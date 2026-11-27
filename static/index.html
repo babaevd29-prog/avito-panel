@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>Авито-монитор</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root {
+  --bg: var(--tg-theme-bg-color, #f3f4f6);
+  --sec: var(--tg-theme-secondary-bg-color, #e7eaee);
+  --text: var(--tg-theme-text-color, #14181f);
+  --hint: var(--tg-theme-hint-color, #66707c);
+  --btn: var(--tg-theme-button-color, #0a7f78);
+  --btn-text: var(--tg-theme-button-text-color, #ffffff);
+  --link: var(--tg-theme-link-color, #0a7f78);
+  --ok: #1f9d6e;
+  --wait: #c28a06;
+  --bad: #d6402f;
+  --line: rgba(128, 128, 128, .28);
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.45 var(--font); }
+body { padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
+main { max-width: 560px; margin: 0 auto; padding: 20px 18px 96px; }
+h1 { margin: 0; font-size: 26px; line-height: 1.15; font-weight: 700; letter-spacing: -.01em; }
+h2 { margin: 0 0 6px; font-size: 18px; font-weight: 650; }
+p { margin: 0; }
+.hint { color: var(--hint); font-size: 14px; }
+
+/* верх: единственный акцент экрана — живой статус */
+.hero { padding: 6px 0 18px; }
+.status { display: flex; align-items: center; gap: 12px; }
+.dot { flex: none; width: 14px; height: 14px; border-radius: 50%; background: var(--hint); position: relative; }
+.dot.ok { background: var(--ok); }
+.dot.wait { background: var(--wait); }
+.dot.bad { background: var(--bad); }
+.dot.ok::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--ok); animation: pulse 2.4s ease-out infinite; }
+@keyframes pulse { 0% { transform: scale(1); opacity: .55; } 100% { transform: scale(3); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .dot.ok::after { animation: none; } }
+.sub { margin-top: 8px; color: var(--hint); }
+.sub strong { color: var(--text); font-weight: 600; }
+
+button, input, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:focus-visible, input:focus-visible, textarea:focus-visible, a:focus-visible { outline: 2px solid var(--btn); outline-offset: 2px; }
+.primary { margin-top: 16px; width: 100%; padding: 13px 16px; border: 0; border-radius: 12px; background: var(--btn); color: var(--btn-text); font-weight: 600; }
+.primary.quiet { background: var(--sec); color: var(--text); }
+.primary:disabled { opacity: .6; }
+.link-btn { background: none; border: 0; padding: 6px 0; color: var(--link); }
+.danger { color: var(--bad); }
+
+/* вкладки */
+.tabs { display: flex; gap: 4px; margin: 4px 0 18px; padding: 4px; background: var(--sec); border-radius: 12px; }
+.tabs button { flex: 1; padding: 9px 4px; border: 0; border-radius: 9px; background: none; color: var(--hint); font-size: 14px; font-weight: 600; }
+.tabs button[aria-selected="true"] { background: var(--bg); color: var(--text); }
+
+/* списки: структура — тонкие линии между строками */
+.rows { margin: 0; padding: 0; list-style: none; }
+.rows > li { padding: 13px 0; border-top: 1px solid var(--line); }
+.rows > li:last-child { border-bottom: 1px solid var(--line); }
+.kv { display: flex; justify-content: space-between; gap: 16px; }
+.kv span:first-child { color: var(--hint); }
+.kv span:last-child { text-align: right; }
+
+.item-title { font-weight: 600; }
+.item-meta { margin-top: 2px; color: var(--hint); font-size: 14px; }
+.item a { color: var(--link); text-decoration: none; }
+.row-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.url { word-break: break-all; font-size: 13px; color: var(--hint); margin-top: 4px; max-height: 2.8em; overflow: hidden; }
+
+/* переключатель */
+.switch { flex: none; position: relative; width: 46px; height: 28px; }
+.switch input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+.switch i { position: absolute; inset: 0; border-radius: 14px; background: var(--line); transition: background .15s; pointer-events: none; }
+.switch i::after { content: ""; position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%; background: #fff; transition: transform .15s; }
+.switch input:checked + i { background: var(--ok); }
+.switch input:checked + i::after { transform: translateX(18px); }
+.switch input:focus-visible + i { outline: 2px solid var(--btn); outline-offset: 2px; }
+
+/* формы */
+form { margin-top: 18px; }
+label { display: block; margin: 14px 0 6px; font-weight: 600; font-size: 15px; }
+input[type=text], input[type=number], input[type=url], textarea {
+  width: 100%; padding: 11px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg);
+}
+textarea { min-height: 84px; resize: vertical; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.note { margin-top: 6px; font-size: 13px; color: var(--hint); }
+.warn { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: rgba(194, 138, 6, .14); font-size: 14px; }
+.empty { padding: 28px 0; text-align: center; color: var(--hint); }
+
+#toast { position: fixed; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom)); transform: translate(-50%, 20px);
+  max-width: 88%; padding: 10px 16px; border-radius: 12px; background: var(--text); color: var(--bg);
+  font-size: 14px; opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s; }
+#toast.show { opacity: 1; transform: translate(-50%, 0); }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <header class="hero">
+    <div class="status"><span id="dot" class="dot"></span><h1 id="title">Загрузка</h1></div>
+    <p id="sub" class="sub"></p>
+    <button id="toggle" class="primary" hidden></button>
+  </header>
+
+  <nav class="tabs" role="tablist" aria-label="Разделы">
+    <button role="tab" data-tab="status" aria-selected="true">Статус</button>
+    <button role="tab" data-tab="searches" aria-selected="false">Поиски</button>
+    <button role="tab" data-tab="filters" aria-selected="false">Настройки</button>
+    <button role="tab" data-tab="history" aria-selected="false">История</button>
+  </nav>
+
+  <section id="tab-status"></section>
+
+  <section id="tab-searches" hidden>
+    <ul id="search-list" class="rows"></ul>
+    <div id="search-warn"></div>
+    <form id="search-form">
+      <h2>Добавить поиск</h2>
+      <p class="hint">Откройте нужную выдачу на Авито, задайте город, категорию и фильтры, скопируйте ссылку из адресной строки.</p>
+      <label for="s-name">Название</label>
+      <input id="s-name" type="text" maxlength="60" placeholder="Например, iPhone в Брянске" autocomplete="off">
+      <label for="s-url">Ссылка на выдачу</label>
+      <input id="s-url" type="url" placeholder="https://www.avito.ru/..." autocomplete="off">
+      <button class="primary" type="submit">Добавить поиск</button>
+    </form>
+  </section>
+
+  <section id="tab-filters" hidden>
+    <form id="filters-form">
+      <h2>Как часто проверять</h2>
+      <div class="two">
+        <div><label for="f-imin">Не чаще, сек</label><input id="f-imin" type="number" min="30" inputmode="numeric"></div>
+        <div><label for="f-imax">Не реже, сек</label><input id="f-imax" type="number" min="40" inputmode="numeric"></div>
+      </div>
+      <p class="note">Каждый раз интервал случайный между этими значениями. Меньше 30 секунд поставить нельзя: Авито может заблокировать адрес.</p>
+
+      <h2 style="margin-top:26px">Цена</h2>
+      <div class="two">
+        <div><label for="f-pmin">От, ₽</label><input id="f-pmin" type="number" min="0" inputmode="numeric" placeholder="без ограничения"></div>
+        <div><label for="f-pmax">До, ₽</label><input id="f-pmax" type="number" min="0" inputmode="numeric" placeholder="без ограничения"></div>
+      </div>
+
+      <h2 style="margin-top:26px">Слова-исключения</h2>
+      <label for="f-stop">Не присылать, если в названии есть</label>
+      <textarea id="f-stop" placeholder="Через запятую или с новой строки: разбит, на запчасти, муляж"></textarea>
+
+      <button class="primary" type="submit">Сохранить настройки</button>
+    </form>
+  </section>
+
+  <section id="tab-history" hidden></section>
+</main>
+<div id="toast" role="status" aria-live="polite"></div>
+
+<script>
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) { try { tg.ready(); tg.expand(); } catch (e) {} }
+const initData = tg ? tg.initData : "";
+
+let S = null;
+let tab = "status";
+let filtersFilled = false;
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, {
+    ...opts,
+    headers: { "Content-Type": "application/json", "X-Init-Data": initData, ...(opts.headers || {}) },
+  });
+  let data = {};
+  try { data = await r.json(); } catch (e) {}
+  if (!r.ok) throw new Error(data.error || "Ошибка " + r.status);
+  return data;
+}
+
+function toast(msg) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => t.classList.remove("show"), 2600);
+}
+
+function ago(ts) {
+  if (!ts) return "ещё не было";
+  const d = Math.max(0, S.now - ts);
+  if (d < 45) return "только что";
+  if (d < 3600) return Math.round(d / 60) + " мин назад";
+  if (d < 86400) return Math.round(d / 3600) + " ч назад";
+  return Math.round(d / 86400) + " дн назад";
+}
+
+function openLink(url) {
+  if (tg && tg.openLink) tg.openLink(url); else window.open(url, "_blank", "noopener");
+}
+
+/* ---------- статус вверху ---------- */
+function heroState() {
+  const st = S.status;
+  if (S.settings.paused) return { cls: "wait", title: "Пауза", sub: "Новые объявления не проверяются." };
+  if (!st.online) {
+    return {
+      cls: "bad",
+      title: "Парсер не на связи",
+      sub: st.worker_seen ? "Последний отклик " + ago(st.worker_seen) + ". Проверьте, что компьютер включён." : "Парсер на компьютере ещё ни разу не выходил на связь.",
+    };
+  }
+  if (st.state === "captcha" || st.state === "blocked")
+    return { cls: "bad", title: "Авито просит проверку", sub: "Откройте окно браузера на компьютере и пройдите капчу." };
+  if (st.state === "error") return { cls: "bad", title: "Ошибка парсера", sub: st.message || "Подробности в журнале на компьютере." };
+  if (st.state === "waiting") return { cls: "wait", title: "Нет активных поисков", sub: "Добавьте поиск на вкладке «Поиски»." };
+  const n = S.searches.filter((s) => s.enabled).length;
+  return {
+    cls: "ok",
+    title: "Следит за объявлениями",
+    sub: "Проверено " + ago(st.last_ok) + ". Активных поисков: " + n + ".",
+  };
+}
+
+function renderHero() {
+  const h = heroState();
+  $("dot").className = "dot " + h.cls;
+  $("title").textContent = h.title;
+  $("sub").textContent = h.sub;
+  const b = $("toggle");
+  b.hidden = false;
+  b.textContent = S.settings.paused ? "Продолжить" : "Поставить на паузу";
+  b.className = "primary" + (S.settings.paused ? "" : " quiet");
+}
+
+/* ---------- вкладки ---------- */
+function renderStatus() {
+  const st = S.status;
+  const stateText = { ok: "работает", paused: "на паузе", waiting: "ждёт поиск", blocked: "ограничение Авито", captcha: "нужна капча", error: "ошибка" }[st.state] || "нет данных";
+  $("tab-status").innerHTML =
+    '<ul class="rows">' +
+    '<li class="kv"><span>Парсер на компьютере</span><span>' + (st.online ? "на связи" : "не на связи") + "</span></li>" +
+    '<li class="kv"><span>Последний отклик</span><span>' + ago(st.worker_seen) + "</span></li>" +
+    '<li class="kv"><span>Последняя успешная проверка</span><span>' + ago(st.last_ok) + "</span></li>" +
+    '<li class="kv"><span>Состояние</span><span>' + esc(stateText) + "</span></li>" +
+    '<li class="kv"><span>Найдено за сутки</span><span>' + S.found_24h + "</span></li>" +
+    "</ul>" +
+    (st.message ? '<p class="note">' + esc(st.message) + "</p>" : "");
+}
+
+function renderSearches() {
+  const list = $("search-list");
+  if (!S.searches.length) {
+    list.innerHTML = '<li class="empty">Поисков пока нет. Добавьте первый ниже.</li>';
+  } else {
+    list.innerHTML = S.searches.map((s) =>
+      '<li><div class="row-top"><div><div class="item-title">' + esc(s.name) + "</div>" +
+      '<div class="url">' + esc(s.url) + "</div></div>" +
+      '<label class="switch" aria-label="Включить поиск"><input type="checkbox" data-toggle="' + s.id + '"' + (s.enabled ? " checked" : "") + "><i></i></label></div>" +
+      '<button class="link-btn danger" data-del="' + s.id + '">Удалить</button></li>'
+    ).join("");
+  }
+  const active = S.searches.filter((s) => s.enabled).length;
+  $("search-warn").innerHTML = active > 3
+    ? '<p class="warn">Активных поисков больше трёх: парсер делает больше запросов, и риск капчи выше. Лучше оставить несколько самых нужных.</p>'
+    : "";
+}
+
+function fillFilters() {
+  const s = S.settings;
+  $("f-imin").value = s.interval_min;
+  $("f-imax").value = s.interval_max;
+  $("f-pmin").value = s.price_min == null ? "" : s.price_min;
+  $("f-pmax").value = s.price_max == null ? "" : s.price_max;
+  $("f-stop").value = (s.stop_words || []).join(", ");
+  filtersFilled = true;
+}
+
+function renderHistory() {
+  const box = $("tab-history");
+  if (!S.found.length) {
+    box.innerHTML = '<p class="empty">Пока ничего не найдено. Новые объявления появятся здесь и придут в чат.</p>';
+    return;
+  }
+  box.innerHTML = '<ul class="rows">' + S.found.map((f) =>
+    '<li class="item"><a href="' + esc(f.url) + '" data-open="' + esc(f.url) + '" class="item-title">' + esc(f.title) + "</a>" +
+    '<div class="item-meta">' + esc([f.price, f.date_text].filter(Boolean).join(", ")) + "</div>" +
+    '<div class="item-meta">Найдено ' + ago(f.found_at) + (f.search_name ? ", поиск «" + esc(f.search_name) + "»" : "") + "</div></li>"
+  ).join("") + "</ul>";
+}
+
+function renderAll() {
+  renderHero();
+  renderStatus();
+  renderSearches();
+  renderHistory();
+  if (!filtersFilled) fillFilters();
+}
+
+function showTab(name) {
+  tab = name;
+  document.querySelectorAll(".tabs button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === name)));
+  ["status", "searches", "filters", "history"].forEach((t) => ($("tab-" + t).hidden = t !== name));
+}
+
+/* ---------- загрузка и действия ---------- */
+async function load() {
+  try {
+    S = await api("/api/state");
+    renderAll();
+  } catch (e) {
+    if (!S) {
+      $("dot").className = "dot bad";
+      $("title").textContent = "Нет доступа";
+      $("sub").textContent = e.message;
+    }
+  }
+}
+
+async function act(fn, okMsg) {
+  try {
+    await fn();
+    if (okMsg) toast(okMsg);
+    await load();
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+document.querySelector(".tabs").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-tab]");
+  if (b) showTab(b.dataset.tab);
+});
+
+$("toggle").addEventListener("click", () =>
+  act(() => api("/api/settings", { method: "POST", body: JSON.stringify({ paused: !S.settings.paused }) }), S.settings.paused ? "Продолжаем" : "Поставлено на паузу")
+);
+
+$("search-list").addEventListener("change", (e) => {
+  const id = e.target.dataset.toggle;
+  if (id) act(() => api("/api/searches/" + id, { method: "PATCH", body: JSON.stringify({ enabled: e.target.checked }) }));
+});
+$("search-list").addEventListener("click", (e) => {
+  const id = e.target.dataset.del;
+  if (!id) return;
+  const s = S.searches.find((x) => String(x.id) === id);
+  if (confirm("Удалить поиск «" + (s ? s.name : "") + "»? История по нему тоже удалится.")) {
+    act(() => api("/api/searches/" + id, { method: "DELETE" }), "Поиск удалён");
+  }
+});
+$("tab-history").addEventListener("click", (e) => {
+  const a = e.target.closest("a[data-open]");
+  if (a) { e.preventDefault(); openLink(a.dataset.open); }
+});
+
+$("search-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  act(async () => {
+    await api("/api/searches", { method: "POST", body: JSON.stringify({ name: $("s-name").value, url: $("s-url").value }) });
+    $("s-name").value = "";
+    $("s-url").value = "";
+  }, "Поиск добавлен");
+});
+
+$("filters-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  act(async () => {
+    const r = await api("/api/settings", {
+      method: "POST",
+      body: JSON.stringify({
+        interval_min: $("f-imin").value,
+        interval_max: $("f-imax").value,
+        price_min: $("f-pmin").value,
+        price_max: $("f-pmax").value,
+        stop_words: $("f-stop").value,
+      }),
+    });
+    S.settings = r.settings;
+    fillFilters();
+  }, "Настройки сохранены");
+});
+
+load();
+setInterval(() => { if (document.visibilityState === "visible") load(); }, 10000);
+</script>
+</body>
+</html>

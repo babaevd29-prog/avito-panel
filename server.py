@@ -1,0 +1,631 @@
+#!/usr/bin/env python3
+"""
+Панель управления Авито-монитором: сервер + Telegram Mini App.
+
+Что делает:
+  * отдаёт страницу мини-приложения (static/index.html) и API для неё;
+  * принимает от парсера на ПК найденные объявления и статус;
+  * сам отправляет уведомления в Telegram (очередь outbox, с повторами);
+  * хранит настройки, список поисков и историю в SQLite.
+
+Запуск: start_panel.bat (локально) или `python server.py` (на сервере).
+"""
+import functools
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import sqlite3
+import threading
+import time
+from html import escape
+from pathlib import Path
+from urllib.parse import parse_qsl
+
+import requests
+from flask import Flask, jsonify, request, send_from_directory
+
+BASE_DIR = Path(__file__).resolve().parent
+
+
+# ----------------------------------------------------------------- настройки
+def load_env(path: Path) -> None:
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+load_env(BASE_DIR / "panel.env")
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+OWNER_ID = int(os.getenv("OWNER_ID", "0") or 0)
+WORKER_KEY = os.getenv("WORKER_KEY", "").strip()
+PUBLIC_URL = os.getenv("PUBLIC_URL", "").strip()
+DEV_MODE = os.getenv("DEV_MODE", "0") == "1"
+HOST = os.getenv("HOST", "0.0.0.0")
+PORT = int(os.getenv("PORT", "3000"))
+TG_PROXY = os.getenv("TELEGRAM_PROXY", "").strip()
+DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data")))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = DATA_DIR / "panel.db"
+
+ONLINE_WINDOW = 300  # парсер считается «на связи», если выходил на связь не позже 5 минут назад
+OFFLINE_ALERT_AFTER = 600
+MAX_NOTIFY_PER_BATCH = 15
+MAX_SEARCHES = 10
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s", datefmt="%d.%m %H:%M:%S")
+log = logging.getLogger("panel")
+
+
+def safe(text) -> str:
+    """Убирает токен бота из текста (в ошибках requests он встречается в адресе)."""
+    s = str(text)
+    return s.replace(BOT_TOKEN, "***") if BOT_TOKEN else s
+
+
+# ---------------------------------------------------------------------- база
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS searches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, url TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS seen (
+    search_id INTEGER NOT NULL, item_id TEXT NOT NULL, PRIMARY KEY (search_id, item_id));
+CREATE TABLE IF NOT EXISTS found (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, search_id INTEGER NOT NULL, item_id TEXT NOT NULL,
+    title TEXT, price TEXT, date_text TEXT, url TEXT, found_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL,
+    sent INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
+"""
+
+_con = None
+_lock = threading.RLock()
+
+
+def init_db() -> None:
+    global _con
+    _con = sqlite3.connect(DB_PATH, check_same_thread=False)
+    _con.row_factory = sqlite3.Row
+    with _lock:
+        _con.executescript(SCHEMA)
+        _con.commit()
+
+
+def run(sql: str, args=()):
+    with _lock:
+        cur = _con.execute(sql, args)
+        _con.commit()
+        return cur
+
+
+def rows(sql: str, args=()) -> list:
+    with _lock:
+        return [dict(r) for r in _con.execute(sql, args).fetchall()]
+
+
+def one(sql: str, args=()):
+    r = rows(sql, args)
+    return r[0] if r else None
+
+
+def kv_get(key: str, default=None):
+    r = one("SELECT value FROM kv WHERE key=?", (key,))
+    return r["value"] if r else default
+
+
+def kv_set(key: str, value) -> None:
+    run("INSERT OR REPLACE INTO kv(key, value) VALUES (?, ?)", (key, str(value)))
+
+
+def kv_get_json(key: str, default):
+    raw = kv_get(key)
+    try:
+        return json.loads(raw) if raw else default
+    except ValueError:
+        return default
+
+
+DEFAULT_SETTINGS = {
+    "paused": False,
+    "interval_min": 60,
+    "interval_max": 120,
+    "price_min": None,
+    "price_max": None,
+    "stop_words": [],
+}
+
+
+def get_settings() -> dict:
+    s = dict(DEFAULT_SETTINGS)
+    s.update(kv_get_json("settings", {}))
+    return s
+
+
+def save_settings(s: dict) -> None:
+    kv_set("settings", json.dumps(s, ensure_ascii=False))
+
+
+def enqueue(text: str) -> None:
+    run("INSERT INTO outbox(text, created) VALUES (?, ?)", (text, int(time.time())))
+
+
+# ------------------------------------------------------------------ Telegram
+def tg_call(method: str, payload: dict, timeout: int = 20):
+    sess = requests.Session()
+    kwargs = {}
+    if TG_PROXY:
+        sess.trust_env = False
+        kwargs["proxies"] = {"http": TG_PROXY, "https": TG_PROXY}
+    return sess.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", json=payload, timeout=timeout, **kwargs)
+
+
+def tg_send(text: str):
+    """Возвращает (успех, сколько секунд подождать до повтора)."""
+    r = tg_call(
+        "sendMessage",
+        {"chat_id": OWNER_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": False},
+    )
+    if r.status_code == 200:
+        return True, 0
+    retry = 0
+    if r.status_code == 429:
+        try:
+            retry = int(r.json()["parameters"]["retry_after"])
+        except Exception:  # noqa: BLE001
+            retry = 10
+    log.warning("Telegram вернул %s: %s", r.status_code, safe(r.text[:200]))
+    return False, retry
+
+
+def notifier_loop() -> None:
+    """Отправляет сообщения из очереди и следит, что парсер на ПК жив."""
+    last_cleanup = 0
+    while True:
+        delay = 5
+        try:
+            now = int(time.time())
+            seen_ts = kv_get("worker_seen")
+            if seen_ts and now - int(seen_ts) > OFFLINE_ALERT_AFTER and kv_get("offline_alerted") != "1":
+                kv_set("offline_alerted", "1")
+                enqueue("⚠️ Парсер на ПК не выходит на связь больше 10 минут (компьютер выключен или спит?).")
+
+            if BOT_TOKEN and OWNER_ID:
+                for r in rows("SELECT id, text FROM outbox WHERE sent=0 ORDER BY id LIMIT 5"):
+                    ok, retry = tg_send(r["text"])
+                    if not ok:
+                        delay = max(20, retry)
+                        break
+                    run("UPDATE outbox SET sent=1 WHERE id=?", (r["id"],))
+                    delay = 1
+                    time.sleep(0.5)
+
+            if now - last_cleanup > 3600:
+                last_cleanup = now
+                run("DELETE FROM outbox WHERE sent=1 AND created<?", (now - 7 * 86400,))
+                run("DELETE FROM found WHERE found_at<?", (now - 30 * 86400,))
+        except Exception as e:  # noqa: BLE001
+            log.warning("Отправка не удалась: %s", safe(e)[:200])
+            delay = 30
+        time.sleep(delay)
+
+
+def updates_loop() -> None:
+    """Проверяет связь с Telegram и отвечает на сообщения: кнопкой, открывающей панель."""
+    try:
+        r = tg_call("getMe", {})
+        if r.status_code == 200:
+            log.info("Telegram: бот @%s подключён", r.json()["result"].get("username"))
+        else:
+            log.warning("Telegram getMe: %s %s", r.status_code, safe(r.text[:200]))
+    except Exception as e:  # noqa: BLE001
+        log.warning("Telegram недоступен с сервера: %s", safe(e)[:200])
+    try:
+        tg_call("deleteWebhook", {"drop_pending_updates": False})
+    except Exception:  # noqa: BLE001
+        pass
+    offset = 0
+    while True:
+        try:
+            r = tg_call(
+                "getUpdates",
+                {"offset": offset, "timeout": 25, "allowed_updates": ["message"]},
+                timeout=40,
+            )
+            if r.status_code != 200:
+                log.warning("getUpdates: %s %s", r.status_code, safe(r.text[:200]))
+                time.sleep(20)
+                continue
+            for u in r.json().get("result", []):
+                offset = u["update_id"] + 1
+                m = u.get("message") or {}
+                chat_id = (m.get("chat") or {}).get("id")
+                user_id = (m.get("from") or {}).get("id")
+                if not chat_id or user_id != OWNER_ID:
+                    continue  # чужим не отвечаем
+                url = effective_public_url()
+                if url:
+                    payload = {
+                        "chat_id": chat_id,
+                        "text": "Панель управления мониторингом Авито:",
+                        "reply_markup": {"inline_keyboard": [[{"text": "Открыть панель", "web_app": {"url": url}}]]},
+                    }
+                else:
+                    payload = {
+                        "chat_id": chat_id,
+                        "text": "Панель ещё не подключена. Задай кнопку меню в @BotFather "
+                        "(/mybots, бот, Bot Settings, Menu Button) с адресом сервера и открой панель этой кнопкой.",
+                    }
+                tg_call("sendMessage", payload)
+        except Exception as e:  # noqa: BLE001
+            log.warning("getUpdates не удалось: %s", safe(e)[:200])
+            time.sleep(20)
+
+
+def menu_setter() -> None:
+    """Один раз ставит в чате с ботом кнопку меню, открывающую панель."""
+    while True:
+        try:
+            r = tg_call(
+                "setChatMenuButton",
+                {
+                    "chat_id": OWNER_ID,
+                    "menu_button": {"type": "web_app", "text": "Панель", "web_app": {"url": PUBLIC_URL}},
+                },
+            )
+            if r.status_code == 200:
+                log.info("Кнопка меню «Панель» установлена")
+                return
+            log.warning("setChatMenuButton: %s", safe(r.text[:200]))
+        except Exception as e:  # noqa: BLE001
+            log.warning("setChatMenuButton не удалось: %s", safe(e)[:200])
+        time.sleep(60)
+
+
+# --------------------------------------------------------------- авторизация
+def check_init_data(init_data: str):
+    """Проверяет подпись данных Telegram Mini App. Возвращает dict пользователя или None."""
+    if not init_data or not BOT_TOKEN:
+        return None
+    pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+    their_hash = pairs.pop("hash", None)
+    if not their_hash:
+        return None
+    data_check = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+    secret = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
+    calc = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(calc, their_hash):
+        return None
+    try:
+        if time.time() - int(pairs.get("auth_date", "0")) > 86400:
+            return None
+        return json.loads(pairs.get("user", "{}"))
+    except ValueError:
+        return None
+
+
+def effective_public_url() -> str:
+    return PUBLIC_URL or kv_get("public_url", "") or ""
+
+
+def learn_public_url() -> None:
+    """Адрес панели берём из заголовка запроса, но только после проверки подписи Telegram."""
+    host = (request.headers.get("X-Forwarded-Host") or request.host or "").split(",")[0].strip()
+    if not host or host.startswith(("127.", "localhost", "0.0.0.0")):
+        return
+    url = f"https://{host}"
+    if kv_get("public_url") != url:
+        kv_set("public_url", url)
+
+
+def user_required(fn):
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        local = request.remote_addr in ("127.0.0.1", "::1") and not request.headers.get("X-Forwarded-For")
+        if DEV_MODE and local:
+            return fn(*a, **kw)
+        user = check_init_data(request.headers.get("X-Init-Data", ""))
+        if not OWNER_ID or not user or int(user.get("id", 0)) != OWNER_ID:
+            return jsonify(error="Нет доступа. Откройте панель из Telegram-бота."), 401
+        learn_public_url()
+        return fn(*a, **kw)
+
+    return wrapper
+
+
+def worker_required(fn):
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        key = request.headers.get("X-Worker-Key", "")
+        if not WORKER_KEY or not hmac.compare_digest(key, WORKER_KEY):
+            return jsonify(error="forbidden"), 401
+        return fn(*a, **kw)
+
+    return wrapper
+
+
+# ------------------------------------------------------------------ фильтры
+def first_number(text: str):
+    m = re.search(r"\d[\d\s\u00a0]*", text or "")
+    if not m:
+        return None
+    digits = re.sub(r"\D", "", m.group(0))
+    return int(digits) if digits and len(digits) <= 10 else None
+
+
+def passes(item: dict, st: dict) -> bool:
+    title = item["title"].lower()
+    if any(w in title for w in st["stop_words"]):
+        return False
+    price = first_number(item["price"])
+    if price is not None:
+        if st["price_min"] is not None and price < st["price_min"]:
+            return False
+        if st["price_max"] is not None and price > st["price_max"]:
+            return False
+    return True
+
+
+def to_int_or_none(v):
+    try:
+        n = int(str(v).strip())
+    except (TypeError, ValueError):
+        return None
+    return n if n >= 0 else None
+
+
+def clean_items(raw) -> list:
+    out = []
+    for it in (raw or [])[:100]:
+        if not isinstance(it, dict):
+            continue
+        url = str(it.get("url", ""))[:400]
+        iid = str(it.get("id", ""))[:40]
+        if not iid or not url.startswith("https://www.avito.ru/"):
+            continue
+        out.append(
+            {
+                "id": iid,
+                "title": str(it.get("title", ""))[:300],
+                "price": str(it.get("price", ""))[:60],
+                "date": str(it.get("date", ""))[:60],
+                "url": url,
+            }
+        )
+    return out
+
+
+def format_message(it: dict, search_name: str, multi: bool) -> str:
+    lines = [f"🆕 <b>{escape(it['title'])}</b>"]
+    if it["price"]:
+        lines.append(f"💰 {escape(it['price'])}")
+    if it["date"]:
+        lines.append(f"🕒 {escape(it['date'])}")
+    if multi:
+        lines.append(f"🔎 {escape(search_name)}")
+    lines.append(it["url"])
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------- API
+app = Flask(__name__, static_folder=None)
+
+
+@app.get("/")
+def index():
+    resp = send_from_directory(BASE_DIR / "static", "index.html")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.get("/health")
+def health():
+    return jsonify(ok=True)
+
+
+# ---- для мини-приложения
+@app.get("/api/state")
+@user_required
+def api_state():
+    now = int(time.time())
+    status = kv_get_json("status", {})
+    seen_ts = kv_get("worker_seen")
+    seen_ts = int(seen_ts) if seen_ts else None
+    history = rows(
+        "SELECT f.id, f.title, f.price, f.date_text, f.url, f.found_at, s.name AS search_name "
+        "FROM found f LEFT JOIN searches s ON s.id = f.search_id ORDER BY f.id DESC LIMIT 50"
+    )
+    day = one("SELECT COUNT(*) AS n FROM found WHERE found_at > ?", (now - 86400,))["n"]
+    return jsonify(
+        now=now,
+        dev=DEV_MODE,
+        settings=get_settings(),
+        searches=rows("SELECT id, name, url, enabled FROM searches ORDER BY id"),
+        status={
+            "state": status.get("state"),
+            "message": status.get("message", ""),
+            "last_ok": status.get("last_ok"),
+            "worker_seen": seen_ts,
+            "online": bool(seen_ts and now - seen_ts <= ONLINE_WINDOW),
+        },
+        found=history,
+        found_24h=day,
+    )
+
+
+@app.post("/api/settings")
+@user_required
+def api_settings():
+    d = request.get_json(silent=True) or {}
+    s = get_settings()
+    if "paused" in d:
+        s["paused"] = bool(d["paused"])
+    if "interval_min" in d or "interval_max" in d:
+        im = max(30, to_int_or_none(d.get("interval_min", s["interval_min"])) or 60)
+        iM = max(im + 10, to_int_or_none(d.get("interval_max", s["interval_max"])) or 120)
+        s["interval_min"], s["interval_max"] = im, min(iM, 3600)
+    if "price_min" in d:
+        s["price_min"] = to_int_or_none(d["price_min"]) if str(d["price_min"]).strip() else None
+    if "price_max" in d:
+        s["price_max"] = to_int_or_none(d["price_max"]) if str(d["price_max"]).strip() else None
+    if "stop_words" in d:
+        raw = d["stop_words"] if isinstance(d["stop_words"], list) else re.split(r"[,\n]", str(d["stop_words"]))
+        words = []
+        for w in raw:
+            w = str(w).strip().lower()[:40]
+            if w and w not in words:
+                words.append(w)
+        s["stop_words"] = words[:50]
+    save_settings(s)
+    return jsonify(settings=s)
+
+
+@app.post("/api/searches")
+@user_required
+def api_search_add():
+    d = request.get_json(silent=True) or {}
+    name = str(d.get("name", "")).strip()[:60]
+    url = str(d.get("url", "")).strip()
+    if not name:
+        return jsonify(error="Укажите название поиска."), 400
+    if not re.match(r"^https://(www\.)?avito\.ru/[^\s]+$", url):
+        return jsonify(error="Ссылка должна начинаться с https://www.avito.ru/"), 400
+    if one("SELECT COUNT(*) AS n FROM searches")["n"] >= MAX_SEARCHES:
+        return jsonify(error=f"Не больше {MAX_SEARCHES} поисков."), 400
+    run("INSERT INTO searches(name, url, created) VALUES (?, ?, ?)", (name, url[:1500], int(time.time())))
+    return jsonify(ok=True)
+
+
+@app.patch("/api/searches/<int:sid>")
+@user_required
+def api_search_toggle(sid: int):
+    d = request.get_json(silent=True) or {}
+    run("UPDATE searches SET enabled=? WHERE id=?", (1 if d.get("enabled") else 0, sid))
+    return jsonify(ok=True)
+
+
+@app.delete("/api/searches/<int:sid>")
+@user_required
+def api_search_delete(sid: int):
+    run("DELETE FROM seen WHERE search_id=?", (sid,))
+    run("DELETE FROM found WHERE search_id=?", (sid,))
+    run("DELETE FROM searches WHERE id=?", (sid,))
+    return jsonify(ok=True)
+
+
+# ---- для парсера на ПК
+@app.get("/api/worker/config")
+@worker_required
+def worker_config():
+    s = get_settings()
+    return jsonify(
+        paused=s["paused"],
+        interval_min=s["interval_min"],
+        interval_max=s["interval_max"],
+        searches=rows("SELECT id, name, url FROM searches WHERE enabled=1 ORDER BY id"),
+    )
+
+
+@app.post("/api/worker/items")
+@worker_required
+def worker_items():
+    d = request.get_json(silent=True) or {}
+    search = one("SELECT * FROM searches WHERE id=?", (to_int_or_none(d.get("search_id")),))
+    if not search:
+        return jsonify(error="no such search"), 404
+    sid = search["id"]
+    items = clean_items(d.get("items"))
+    seen = {r["item_id"] for r in rows("SELECT item_id FROM seen WHERE search_id=?", (sid,))}
+    seeding = not seen
+    new = [it for it in items if it["id"] not in seen]
+    for it in new:
+        run("INSERT OR IGNORE INTO seen(search_id, item_id) VALUES (?, ?)", (sid, it["id"]))
+    if not new:
+        return jsonify(new=0)
+    if seeding:
+        enqueue(f"🚀 Поиск «{escape(search['name'])}»: запомнил {len(new)} текущих объявлений, дальше присылаю только новые.")
+        return jsonify(new=0, seeded=len(new))
+
+    st = get_settings()
+    multi = one("SELECT COUNT(*) AS n FROM searches WHERE enabled=1")["n"] > 1
+    wanted = [it for it in new if passes(it, st)]  # порядок страницы: самые новые сверху
+    now = int(time.time())
+    for it in wanted:
+        run(
+            "INSERT INTO found(search_id, item_id, title, price, date_text, url, found_at) VALUES (?,?,?,?,?,?,?)",
+            (sid, it["id"], it["title"], it["price"], it["date"], it["url"], now),
+        )
+    for it in reversed(wanted[:MAX_NOTIFY_PER_BATCH]):  # старые первыми, самое новое внизу
+        enqueue(format_message(it, search["name"], multi))
+    if len(wanted) > MAX_NOTIFY_PER_BATCH:
+        enqueue(f"…и ещё {len(wanted) - MAX_NOTIFY_PER_BATCH} новых, смотри в панели.")
+    return jsonify(new=len(new), notified=len(wanted))
+
+
+@app.post("/api/worker/status")
+@worker_required
+def worker_status():
+    d = request.get_json(silent=True) or {}
+    state = str(d.get("state", "ok"))
+    if state not in {"ok", "paused", "waiting", "blocked", "captcha", "error"}:
+        state = "error"
+    now = int(time.time())
+    prev = kv_get_json("status", {})
+    kv_set(
+        "status",
+        json.dumps(
+            {
+                "state": state,
+                "message": str(d.get("message", ""))[:200],
+                "updated": now,
+                "last_ok": now if state == "ok" else prev.get("last_ok"),
+            },
+            ensure_ascii=False,
+        ),
+    )
+    kv_set("worker_seen", now)
+
+    bad = {"blocked", "captcha"}
+    if state in bad and prev.get("state") not in bad:
+        enqueue("⚠️ Авито просит проверку. Открой окно браузера на ПК и пройди капчу, парсер ждёт.")
+    elif state == "ok" and prev.get("state") in bad:
+        enqueue("✅ Доступ к Авито восстановлен, мониторинг продолжается.")
+    if kv_get("offline_alerted") == "1":
+        kv_set("offline_alerted", "0")
+        enqueue("✅ Парсер на ПК снова на связи.")
+    return jsonify(ok=True)
+
+
+# ------------------------------------------------------------------- запуск
+def main() -> None:
+    init_db()
+    if not WORKER_KEY:
+        log.warning("WORKER_KEY не задан: парсер не сможет подключиться.")
+    if not (BOT_TOKEN and OWNER_ID):
+        log.warning("BOT_TOKEN или OWNER_ID не заданы: уведомления в Telegram отправляться не будут.")
+    threading.Thread(target=notifier_loop, daemon=True).start()
+    if BOT_TOKEN and OWNER_ID:
+        threading.Thread(target=updates_loop, daemon=True).start()
+    if PUBLIC_URL and BOT_TOKEN and OWNER_ID:
+        threading.Thread(target=menu_setter, daemon=True).start()
+    elif not PUBLIC_URL:
+        log.info("PUBLIC_URL не задан: адрес запомню при первом открытии панели из Telegram.")
+    log.info("Панель: http://%s:%s  (DEV_MODE=%s)", HOST, PORT, DEV_MODE)
+    try:
+        from waitress import serve
+    except ImportError:
+        app.run(host=HOST, port=PORT, threaded=True)
+    else:
+        serve(app, host=HOST, port=PORT, threads=8)
+
+
+if __name__ == "__main__":
+    main()
