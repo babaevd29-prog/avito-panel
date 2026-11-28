@@ -4,7 +4,42 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
 <title>Авито-монитор</title>
-<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script>
+/* Минимальная замена telegram-web-app.js: панель не зависит от доступа к telegram.org */
+(function () {
+  var raw = location.hash.replace(/^#/, "");
+  try { if (raw) sessionStorage.setItem("tgRaw", raw); else raw = sessionStorage.getItem("tgRaw") || ""; } catch (e) {}
+  var p = new URLSearchParams(raw);
+  var initData = p.get("tgWebAppData") || "";
+  var theme = {};
+  try { theme = JSON.parse(p.get("tgWebAppThemeParams") || "{}"); } catch (e) {}
+  function post(type, data) {
+    try {
+      if (window.TelegramWebviewProxy && window.TelegramWebviewProxy.postEvent) {
+        window.TelegramWebviewProxy.postEvent(type, JSON.stringify(data || {}));
+      } else if (window.external && window.external.notify) {
+        window.external.notify(JSON.stringify({ eventType: type, eventData: data || {} }));
+      } else if (window.parent && window.parent !== window) {
+        window.parent.postMessage(JSON.stringify({ eventType: type, eventData: data || {} }), "*");
+      }
+    } catch (e) {}
+  }
+  Object.keys(theme).forEach(function (k) {
+    document.documentElement.style.setProperty("--tg-theme-" + k.replace(/_/g, "-"), theme[k]);
+  });
+  window.Telegram = {
+    WebApp: {
+      initData: initData,
+      themeParams: theme,
+      inTelegram: !!initData,
+      ready: function () { post("web_app_ready"); },
+      expand: function () { post("web_app_expand"); },
+      close: function () { post("web_app_close"); },
+      openLink: function (url) { post("web_app_open_link", { url: url }); }
+    }
+  };
+})();
+</script>
 <style>
 :root {
   --bg: var(--tg-theme-bg-color, #f3f4f6);
@@ -313,7 +348,7 @@ async function load() {
     if (!S) {
       $("dot").className = "dot bad";
       $("title").textContent = "Нет доступа";
-      $("sub").textContent = e.message;
+      $("sub").textContent = e.message + (initData ? "" : " Telegram не передал данные запуска: откройте панель кнопкой внутри Telegram.");
     }
   }
 }
