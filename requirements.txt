@@ -1,3 +1,5 @@
 flask
 waitress
 requests[socks]
+pymorphy3
+pymorphy3-dicts-ru
