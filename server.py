@@ -64,7 +64,7 @@ DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data")))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "panel.db"
 
-VERSION = "r5"  # версия сервера: видна в /health и в панели, помогает понять, что обновление применилось
+VERSION = "r6"  # версия сервера: видна в /health и в панели, помогает понять, что обновление применилось
 ONLINE_WINDOW = 150  # парсер считается «на связи», если выходил на связь не позже 2,5 минут назад
 OFFLINE_ALERT_AFTER = 420
 MAX_NOTIFY_PER_BATCH = 15
@@ -167,6 +167,7 @@ DEFAULT_SETTINGS = {
     "stop_words": [],
     "only_main_list": True,  # не брать блок «ещё объявления» из других регионов под основной выдачей
     "cities": [],  # если указаны, пропускаем только объявления из этих городов
+    "skip_delivery": False,  # пропускать «доставку» без района: часто это продавцы из других городов
     "geo_center": "",  # центр поиска (город), например «Брянск»
     "geo_radius_km": 0,  # радиус в километрах по прямой, 0 — выключено
 }
@@ -623,8 +624,8 @@ def apply_region_filters(items: list, st: dict):
         if center is None:
             if kv_get("geo_center_alert") != st["geo_center"]:
                 kv_set("geo_center_alert", st["geo_center"])
-                enqueue(f"⚠️ Центр поиска «{escape(st['geo_center'])}» не найден на карте, радиус не применяется. Проверьте название в настройках панели.")
-            radius = 0
+                enqueue(f"⚠️ Центр поиска «{escape(st['geo_center'])}» не найден на карте, поэтому объявления из других городов придерживаю. Проверьте название в настройках панели.")
+            center = False  # центр неизвестен: «на авось» ничего не пропускаем
     if not radius:
         if st["only_main_list"]:
             items = [it for it in items if not it["extra"]]
@@ -636,7 +637,8 @@ def apply_region_filters(items: list, st: dict):
     budget = [MAX_GEO_LOOKUPS]
     for it in items:  # в режиме радиуса блок «ещё объявления» проверяется по расстоянию, а не отбрасывается
         if not it["city"]:
-            ok.append(it)
+            if not it["extra"]:  # в основной выдаче город мог просто не указаться, в блоке «ещё» это чужие регионы
+                ok.append(it)
             continue
         if st["cities"] and city_ok(it, st["cities"]):
             ok.append(it)
@@ -681,6 +683,7 @@ def clean_items(raw) -> list:
                 "location": str(it.get("location", ""))[:200],
                 "city": str(it.get("city", ""))[:60],
                 "extra": bool(it.get("extra", False)),
+                "delivery": bool(it.get("delivery", False)),
                 "url": url,
             }
         )
@@ -693,6 +696,8 @@ def format_message(it: dict, search_name: str, multi: bool) -> str:
         lines.append(f"💰 {escape(it['price'])}")
     if it.get("location"):
         lines.append(f"📍 {escape(it['location'])}")
+    if it.get("delivery") and not it.get("raw_district"):
+        lines.append("🚚 Доставка, адрес продавца не указан")
     if it["date"]:
         lines.append(f"🕒 {escape(it['date'])}")
     if multi:
@@ -785,6 +790,8 @@ def api_settings():
             if c and c.lower() not in [x.lower() for x in cities]:
                 cities.append(c)
         s["cities"] = cities[:30]
+    if "skip_delivery" in d:
+        s["skip_delivery"] = bool(d["skip_delivery"])
     if "geo_center" in d:
         s["geo_center"] = str(d["geo_center"]).strip()[:60]
     if "geo_radius_km" in d:
@@ -890,8 +897,11 @@ def worker_items():
         return jsonify(error="parser outdated"), 409
     items = clean_items(raw_items)
     st = get_settings()
+    if st["skip_delivery"]:
+        items = [it for it in items if not (it["delivery"] and not it["location"])]
     items, pending = apply_region_filters(items, st)
     for it in items:
+        it["raw_district"] = it["location"]  # район из карточки до добавления города
         it["location"] = place_text(it)  # «в Брянске, р-н Бежицкий»
     seen = {r["item_id"] for r in rows("SELECT item_id FROM seen WHERE search_id=?", (sid,))}
     seeding = not seen
