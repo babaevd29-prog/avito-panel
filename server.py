@@ -64,7 +64,7 @@ DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data")))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "panel.db"
 
-VERSION = "r6"  # версия сервера: видна в /health и в панели, помогает понять, что обновление применилось
+VERSION = "r8"  # версия сервера: видна в /health и в панели, помогает понять, что обновление применилось
 ONLINE_WINDOW = 150  # парсер считается «на связи», если выходил на связь не позже 2,5 минут назад
 OFFLINE_ALERT_AFTER = 420
 MAX_NOTIFY_PER_BATCH = 15
@@ -94,7 +94,7 @@ CREATE TABLE IF NOT EXISTS found (
 CREATE TABLE IF NOT EXISTS outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL,
     sent INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS geo_cache (
+CREATE TABLE IF NOT EXISTS geo_cache2 (
     city_key TEXT NOT NULL, center_key TEXT NOT NULL, radius INTEGER NOT NULL,
     found INTEGER NOT NULL, dist REAL, PRIMARY KEY (city_key, center_key, radius));
 CREATE TABLE IF NOT EXISTS favorites (
@@ -479,6 +479,9 @@ def passes(item: dict, st: dict) -> bool:
 
 def city_ok(it: dict, cities: list) -> bool:
     """Город объявления берём из названия на Авито («в Брянске»). Нет данных о городе: пропускаем."""
+    loc = it.get("location", "").lower()
+    if loc and any(c.lower() in loc for c in cities):  # например «Брянский р-н» в адресе из карточки
+        return True
     city = it.get("city", "").lower()
     if not city:
         return True
@@ -496,7 +499,10 @@ def place_text(it: dict) -> str:
         parts.append(f"в {city}")
     if it.get("location"):
         parts.append(it["location"])
-    return ", ".join(parts)
+    text = ", ".join(parts)
+    if it.get("geo_unknown"):
+        text += " ⚠️ на карте не найден, расстояние не проверено"
+    return text
 
 
 # ------------------------------------------------------------ расстояние до города
@@ -575,6 +581,12 @@ def city_distance(city: str, center: dict, radius_km: int):
         dists = [haversine_km(lat, lon, float(r["lat"]), float(r["lon"])) for r in res]
         if dists:
             return True, min(dists)
+    # в квадрате не нашли: ищем по всей России, чтобы отличить «далёкий город» от «карта такого названия не знает»
+    for q in city_variants(city):
+        res = nominatim({"q": q})
+        dists = [haversine_km(lat, lon, float(r["lat"]), float(r["lon"])) for r in res]
+        if dists:
+            return True, min(dists)
     return False, None
 
 
@@ -586,11 +598,13 @@ def radius_status(it: dict, st: dict, center: dict, budget: list, state: dict):
         return True  # объявление из самого центрального города
     radius = st["geo_radius_km"]
     row = one(
-        "SELECT found, dist FROM geo_cache WHERE city_key=? AND center_key=? AND radius=?",
+        "SELECT found, dist FROM geo_cache2 WHERE city_key=? AND center_key=? AND radius=?",
         (city, center["key"], radius),
     )
     if row:
-        return bool(row["found"]) and row["dist"] is not None and row["dist"] <= radius
+        if not row["found"]:
+            return "unknown"  # карта такого места не знает: не теряем объявление, пометим
+        return row["dist"] is not None and row["dist"] <= radius
     if budget[0] <= 0:
         return None
     budget[0] -= 1
@@ -602,11 +616,13 @@ def radius_status(it: dict, st: dict, center: dict, budget: list, state: dict):
         return None
     state["ok"] = True
     run(
-        "INSERT OR REPLACE INTO geo_cache(city_key, center_key, radius, found, dist) VALUES (?,?,?,?,?)",
+        "INSERT OR REPLACE INTO geo_cache2(city_key, center_key, radius, found, dist) VALUES (?,?,?,?,?)",
         (city, center["key"], radius, 1 if found else 0, dist),
     )
-    log.info("Город «%s»: %s", it["city"], f"{dist:.0f} км от центра" if found else "в радиусе не найден")
-    return bool(found) and dist <= radius
+    log.info("Город «%s»: %s", it["city"], f"{dist:.0f} км от центра" if found else "на карте не найден")
+    if not found:
+        return "unknown"
+    return dist <= radius
 
 
 def apply_region_filters(items: list, st: dict):
@@ -636,6 +652,11 @@ def apply_region_filters(items: list, st: dict):
     ok, pending = [], []
     budget = [MAX_GEO_LOOKUPS]
     for it in items:  # в режиме радиуса блок «ещё объявления» проверяется по расстоянию, а не отбрасывается
+        if it.get("distance_km") is not None:
+            # Авито сам указал расстояние до объявления, его и используем (карта не нужна)
+            if (st["cities"] and it["city"] and city_ok(it, st["cities"])) or it["distance_km"] <= radius:
+                ok.append(it)
+            continue
         if not it["city"]:
             if not it["extra"]:  # в основной выдаче город мог просто не указаться, в блоке «ещё» это чужие регионы
                 ok.append(it)
@@ -645,6 +666,9 @@ def apply_region_filters(items: list, st: dict):
             continue
         verdict = None if center is False else radius_status(it, st, center, budget, state)
         if verdict is True:
+            ok.append(it)
+        elif verdict == "unknown":
+            it["geo_unknown"] = True
             ok.append(it)
         elif verdict is None:
             pending.append(it)
@@ -663,6 +687,13 @@ def to_int_or_none(v):
     except (TypeError, ValueError):
         return None
     return n if n >= 0 else None
+
+
+def _to_float(v):
+    try:
+        return float(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 def clean_items(raw) -> list:
@@ -684,6 +715,7 @@ def clean_items(raw) -> list:
                 "city": str(it.get("city", ""))[:60],
                 "extra": bool(it.get("extra", False)),
                 "delivery": bool(it.get("delivery", False)),
+                "distance_km": _to_float(it.get("distance_km")),
                 "url": url,
             }
         )
@@ -698,6 +730,9 @@ def format_message(it: dict, search_name: str, multi: bool) -> str:
         lines.append(f"📍 {escape(it['location'])}")
     if it.get("delivery") and not it.get("raw_district"):
         lines.append("🚚 Доставка, адрес продавца не указан")
+    if it.get("distance_km") is not None:
+        d = it["distance_km"]
+        lines.append(f"📏 {d:.0f} км" if d >= 10 else f"📏 {d:.1f} км")
     if it["date"]:
         lines.append(f"🕒 {escape(it['date'])}")
     if multi:
