@@ -15,6 +15,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -26,6 +27,13 @@ from urllib.parse import parse_qsl
 
 import requests
 from flask import Flask, jsonify, request, send_from_directory
+
+try:  # приводит «в Дятьково», «в Жуковке», «в Орле» к начальной форме; без неё работает хуже
+    import pymorphy3
+
+    _MORPH = pymorphy3.MorphAnalyzer()
+except Exception:  # noqa: BLE001
+    _MORPH = None
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -85,6 +93,9 @@ CREATE TABLE IF NOT EXISTS found (
 CREATE TABLE IF NOT EXISTS outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL,
     sent INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS geo_cache (
+    city_key TEXT NOT NULL, center_key TEXT NOT NULL, radius INTEGER NOT NULL,
+    found INTEGER NOT NULL, dist REAL, PRIMARY KEY (city_key, center_key, radius));
 CREATE TABLE IF NOT EXISTS favorites (
     id INTEGER PRIMARY KEY AUTOINCREMENT, item_key TEXT NOT NULL UNIQUE, search_id INTEGER,
     search_name TEXT, title TEXT, price TEXT, location TEXT, date_text TEXT, url TEXT,
@@ -153,6 +164,10 @@ DEFAULT_SETTINGS = {
     "price_min": None,
     "price_max": None,
     "stop_words": [],
+    "only_main_list": True,  # не брать блок «ещё объявления» из других регионов под основной выдачей
+    "cities": [],  # если указаны, пропускаем только объявления из этих городов
+    "geo_center": "",  # центр поиска (город), например «Брянск»
+    "geo_radius_km": 0,  # радиус в километрах по прямой, 0 — выключено
 }
 
 
@@ -460,6 +475,185 @@ def passes(item: dict, st: dict) -> bool:
     return True
 
 
+def city_ok(it: dict, cities: list) -> bool:
+    """Город объявления берём из названия на Авито («в Брянске»). Нет данных о городе: пропускаем."""
+    city = it.get("city", "").lower()
+    if not city:
+        return True
+    for c in cities:
+        c = c.lower()
+        if city.startswith(c[: max(4, len(c) - 1)]):
+            return True
+    return False
+
+
+def place_text(it: dict) -> str:
+    parts = []
+    city = it.get("city", "")
+    if city and city.lower()[:4] not in it.get("location", "").lower():
+        parts.append(f"в {city}")
+    if it.get("location"):
+        parts.append(it["location"])
+    return ", ".join(parts)
+
+
+# ------------------------------------------------------------ расстояние до города
+GEO_UA = "AvitoMonitorPanel/1.0 (personal use)"
+MAX_GEO_LOOKUPS = 5  # столько новых городов определяем за один запрос от парсера (лимит карты: 1 запрос в секунду)
+_last_geo_call = 0.0
+
+
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Расстояние по прямой между двумя точками на земле, км."""
+    r = 6371.0088
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = p2 - p1, math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+def nominatim(params: dict) -> list:
+    """Поиск места на карте OpenStreetMap. Не чаще раза в секунду, как просят правила сервиса."""
+    global _last_geo_call
+    wait = 1.1 - (time.time() - _last_geo_call)
+    if wait > 0:
+        time.sleep(wait)
+    _last_geo_call = time.time()
+    r = requests.get(
+        "https://nominatim.openstreetmap.org/search",
+        params={**params, "format": "jsonv2", "accept-language": "ru", "countrycodes": "ru", "limit": 5},
+        headers={"User-Agent": GEO_UA},
+        timeout=10,
+    )
+    r.raise_for_status()
+    return r.json()
+
+
+def city_variants(name: str) -> list:
+    """Названия для поиска на карте: начальная форма («Орёл») и как написано в объявлении («Орле»)."""
+    variants = []
+    if _MORPH:
+        parts = []
+        for w in re.split(r"(\s+|-)", name):
+            if not w.strip() or w == "-":
+                parts.append(w)
+                continue
+            parses = _MORPH.parse(w)
+            best = next((p for p in parses if "Geox" in p.tag), parses[0])
+            parts.append(best.normal_form)
+        variants.append("".join(parts).strip().title())
+    if name not in variants:
+        variants.append(name)
+    return variants
+
+
+def get_center(name: str):
+    """Координаты центра поиска (запоминаются). None: такого места нет на карте. Исключение: нет связи."""
+    key = name.strip().lower()
+    cached = kv_get_json("geo_center", {})
+    if cached.get("key") == key and "lat" in cached:
+        return cached
+    res = nominatim({"q": name})
+    if not res:
+        return None
+    center = {"key": key, "name": name, "lat": float(res[0]["lat"]), "lon": float(res[0]["lon"])}
+    kv_set("geo_center", json.dumps(center, ensure_ascii=False))
+    return center
+
+
+def city_distance(city: str, center: dict, radius_km: int):
+    """(найден ли город рядом с центром, расстояние в км). Ищем только в квадрате вокруг центра,
+    поэтому одноимённые деревни из других областей не путаются. Исключение: нет связи с картой."""
+    lat, lon = center["lat"], center["lon"]
+    dlat = radius_km / 111.0 * 1.15
+    dlon = dlat / max(0.2, math.cos(math.radians(lat)))
+    viewbox = f"{lon - dlon},{lat + dlat},{lon + dlon},{lat - dlat}"
+    for q in city_variants(city):
+        res = nominatim({"q": q, "viewbox": viewbox, "bounded": 1})
+        dists = [haversine_km(lat, lon, float(r["lat"]), float(r["lon"])) for r in res]
+        if dists:
+            return True, min(dists)
+    return False, None
+
+
+def radius_status(it: dict, st: dict, center: dict, budget: list, state: dict):
+    """True: в радиусе, False: вне радиуса, None: пока не определили (повторим в следующий раз)."""
+    city = it["city"].strip().lower()
+    cname = st["geo_center"].strip().lower()
+    if city.startswith(cname[: max(4, len(cname) - 1)]):
+        return True  # объявление из самого центрального города
+    radius = st["geo_radius_km"]
+    row = one(
+        "SELECT found, dist FROM geo_cache WHERE city_key=? AND center_key=? AND radius=?",
+        (city, center["key"], radius),
+    )
+    if row:
+        return bool(row["found"]) and row["dist"] is not None and row["dist"] <= radius
+    if budget[0] <= 0:
+        return None
+    budget[0] -= 1
+    try:
+        found, dist = city_distance(it["city"], center, radius)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Карта недоступна: %s", safe(e)[:200])
+        state["failed"] = True
+        return None
+    state["ok"] = True
+    run(
+        "INSERT OR REPLACE INTO geo_cache(city_key, center_key, radius, found, dist) VALUES (?,?,?,?,?)",
+        (city, center["key"], radius, 1 if found else 0, dist),
+    )
+    log.info("Город «%s»: %s", it["city"], f"{dist:.0f} км от центра" if found else "в радиусе не найден")
+    return bool(found) and dist <= radius
+
+
+def apply_region_filters(items: list, st: dict):
+    """Возвращает (подходящие объявления, объявления, по которым решение отложено)."""
+    radius = st["geo_radius_km"] if st["geo_center"] else 0
+    center = None
+    state = {"failed": False, "ok": False}
+    if radius:
+        try:
+            center = get_center(st["geo_center"])
+        except Exception as e:  # noqa: BLE001
+            log.warning("Центр поиска не определён, карта недоступна: %s", safe(e)[:200])
+            state["failed"] = True
+            center = False
+        if center is None:
+            if kv_get("geo_center_alert") != st["geo_center"]:
+                kv_set("geo_center_alert", st["geo_center"])
+                enqueue(f"⚠️ Центр поиска «{escape(st['geo_center'])}» не найден на карте, радиус не применяется. Проверьте название в настройках панели.")
+            radius = 0
+    if not radius:
+        if st["only_main_list"]:
+            items = [it for it in items if not it["extra"]]
+        if st["cities"]:
+            items = [it for it in items if city_ok(it, st["cities"])]
+        return items, []
+
+    ok, pending = [], []
+    budget = [MAX_GEO_LOOKUPS]
+    for it in items:  # в режиме радиуса блок «ещё объявления» проверяется по расстоянию, а не отбрасывается
+        if not it["city"]:
+            ok.append(it)
+            continue
+        if st["cities"] and city_ok(it, st["cities"]):
+            ok.append(it)
+            continue
+        verdict = None if center is False else radius_status(it, st, center, budget, state)
+        if verdict is True:
+            ok.append(it)
+        elif verdict is None:
+            pending.append(it)
+    if state["failed"] and kv_get("geo_alerted") != "1":
+        kv_set("geo_alerted", "1")
+        enqueue("⚠️ Не удаётся определить расстояние до городов (карта OpenStreetMap недоступна с сервера). Объявления из соседних городов придерживаю, пока связь не восстановится.")
+    elif state["ok"] and not state["failed"] and kv_get("geo_alerted") == "1":
+        kv_set("geo_alerted", "0")
+        enqueue("✅ Карта снова доступна, расстояния определяются.")
+    return ok, pending
+
+
 def to_int_or_none(v):
     try:
         n = int(str(v).strip())
@@ -484,6 +678,8 @@ def clean_items(raw) -> list:
                 "price": str(it.get("price", ""))[:60],
                 "date": str(it.get("date", ""))[:60],
                 "location": str(it.get("location", ""))[:200],
+                "city": str(it.get("city", ""))[:60],
+                "extra": bool(it.get("extra", False)),
                 "url": url,
             }
         )
@@ -576,6 +772,20 @@ def api_settings():
             if w and w not in words:
                 words.append(w)
         s["stop_words"] = words[:50]
+    if "only_main_list" in d:
+        s["only_main_list"] = bool(d["only_main_list"])
+    if "cities" in d:
+        raw = d["cities"] if isinstance(d["cities"], list) else re.split(r"[,\n]", str(d["cities"]))
+        cities = []
+        for c in raw:
+            c = str(c).strip()[:40]
+            if c and c.lower() not in [x.lower() for x in cities]:
+                cities.append(c)
+        s["cities"] = cities[:30]
+    if "geo_center" in d:
+        s["geo_center"] = str(d["geo_center"]).strip()[:60]
+    if "geo_radius_km" in d:
+        s["geo_radius_km"] = min(to_int_or_none(d["geo_radius_km"]) or 0, 500)
     save_settings(s)
     return jsonify(settings=s)
 
@@ -667,8 +877,15 @@ def worker_items():
         return jsonify(error="no such search"), 404
     sid = search["id"]
     items = clean_items(d.get("items"))
+    st = get_settings()
+    items, pending = apply_region_filters(items, st)
+    for it in items:
+        it["location"] = place_text(it)  # «в Брянске, р-н Бежицкий»
     seen = {r["item_id"] for r in rows("SELECT item_id FROM seen WHERE search_id=?", (sid,))}
     seeding = not seen
+    if seeding:  # при первом запуске нерешённые тоже считаем старыми, чтобы не слать их потом
+        for it in pending:
+            run("INSERT OR IGNORE INTO seen(search_id, item_id) VALUES (?, ?)", (sid, it["id"]))
     new = [it for it in items if it["id"] not in seen]
     for it in new:
         run("INSERT OR IGNORE INTO seen(search_id, item_id) VALUES (?, ?)", (sid, it["id"]))
@@ -678,7 +895,6 @@ def worker_items():
         enqueue(f"🚀 Поиск «{escape(search['name'])}»: запомнил {len(new)} текущих объявлений, дальше присылаю только новые.")
         return jsonify(new=0, seeded=len(new))
 
-    st = get_settings()
     multi = one("SELECT COUNT(*) AS n FROM searches WHERE enabled=1")["n"] > 1
     wanted = [it for it in new if passes(it, st)]  # порядок страницы: самые новые сверху
     now = int(time.time())
