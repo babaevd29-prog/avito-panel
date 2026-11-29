@@ -126,6 +126,8 @@ textarea { min-height: 84px; resize: vertical; }
 .note { margin-top: 6px; font-size: 13px; color: var(--hint); }
 .warn { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: rgba(194, 138, 6, .14); font-size: 14px; }
 .empty { padding: 28px 0; text-align: center; color: var(--hint); }
+.check { display: flex; align-items: center; gap: 10px; margin: 14px 0 6px; font-weight: 600; font-size: 15px; }
+.check input { width: 20px; height: 20px; flex: none; accent-color: var(--btn); }
 .heart { flex: none; border: 0; background: none; font-size: 24px; line-height: 1; padding: 2px 4px; }
 .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 22px; }
 .btn2 { padding: 12px 8px; border: 0; border-radius: 12px; background: var(--sec); color: var(--text); font-weight: 600; font-size: 15px; }
@@ -184,6 +186,18 @@ textarea { min-height: 84px; resize: vertical; }
         <div><label for="f-pmin">От, ₽</label><input id="f-pmin" type="number" min="0" inputmode="numeric" placeholder="без ограничения"></div>
         <div><label for="f-pmax">До, ₽</label><input id="f-pmax" type="number" min="0" inputmode="numeric" placeholder="без ограничения"></div>
       </div>
+
+      <h2 style="margin-top:26px">Откуда объявления</h2>
+      <div class="two">
+        <div><label for="f-center">Центр поиска</label><input id="f-center" type="text" maxlength="60" placeholder="Например, Брянск" autocomplete="off"></div>
+        <div><label for="f-radius">Радиус, км</label><input id="f-radius" type="number" min="0" max="500" inputmode="numeric" placeholder="0 — выключен"></div>
+      </div>
+      <p class="note">Расстояние считается по прямой от центра до города объявления, координаты берутся с карты OpenStreetMap. Когда радиус задан, объявления из других городов не отбрасываются сразу, а проверяются по расстоянию, поэтому галочка ниже в этом режиме не используется. Города из списка ниже добавляются к радиусу.</p>
+      <label class="check" for="f-main"><input id="f-main" type="checkbox"><span>Только основная выдача (без радиуса)</span></label>
+      <p class="note">Под основной выдачей Авито добавляет блок «ещё объявления» из других городов и с доставкой. Когда галочка стоит, этот блок пропускается.</p>
+      <label for="f-cities">Только эти города (или добавить к радиусу)</label>
+      <textarea id="f-cities" placeholder="Через запятую: Брянск, Фокино, Сельцо. Пусто: любые"></textarea>
+      <p class="note">Без радиуса пропускаются только города из этого списка. С радиусом они добавляются к тем, что попали в радиус. Название можно в любой форме, например «Брянск».</p>
 
       <h2 style="margin-top:26px">Слова-исключения</h2>
       <label for="f-stop">Не присылать, если в названии есть</label>
@@ -320,6 +334,10 @@ function fillFilters() {
   $("f-pmin").value = s.price_min == null ? "" : s.price_min;
   $("f-pmax").value = s.price_max == null ? "" : s.price_max;
   $("f-stop").value = (s.stop_words || []).join(", ");
+  $("f-center").value = s.geo_center || "";
+  $("f-radius").value = s.geo_radius_km ? s.geo_radius_km : "";
+  $("f-main").checked = s.only_main_list !== false;
+  $("f-cities").value = (s.cities || []).join(", ");
   filtersFilled = true;
 }
 
@@ -460,6 +478,10 @@ $("filters-form").addEventListener("submit", (e) => {
         price_min: $("f-pmin").value,
         price_max: $("f-pmax").value,
         stop_words: $("f-stop").value,
+        geo_center: $("f-center").value,
+        geo_radius_km: $("f-radius").value,
+        only_main_list: $("f-main").checked,
+        cities: $("f-cities").value,
       }),
     });
     S.settings = r.settings;
