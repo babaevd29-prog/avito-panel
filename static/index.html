@@ -199,6 +199,9 @@ textarea { min-height: 84px; resize: vertical; }
       <textarea id="f-cities" placeholder="Через запятую: Брянск, Фокино, Сельцо. Пусто: любые"></textarea>
       <p class="note">Без радиуса пропускаются только города из этого списка. С радиусом они добавляются к тем, что попали в радиус. Название можно в любой форме, например «Брянск».</p>
 
+      <label class="check" for="f-deliv"><input id="f-deliv" type="checkbox"><span>Пропускать «доставку» без района</span></label>
+      <p class="note">Если у объявления в карточке нет района, а есть только пометка «Доставка», продавец может быть из любого города (адрес Авито не показывает). Галочка скрывает такие объявления. Вместе с ними пропадут и местные продавцы, которые указали только доставку.</p>
+
       <h2 style="margin-top:26px">Слова-исключения</h2>
       <label for="f-stop">Не присылать, если в названии есть</label>
       <textarea id="f-stop" placeholder="Через запятую или с новой строки: разбит, на запчасти, муляж"></textarea>
@@ -342,6 +345,7 @@ function fillFilters() {
   $("f-center").value = s.geo_center || "";
   $("f-radius").value = s.geo_radius_km ? s.geo_radius_km : "";
   $("f-main").checked = s.only_main_list !== false;
+  $("f-deliv").checked = !!s.skip_delivery;
   $("f-cities").value = (s.cities || []).join(", ");
   filtersFilled = true;
 }
@@ -486,6 +490,7 @@ $("filters-form").addEventListener("submit", (e) => {
         geo_center: $("f-center").value,
         geo_radius_km: $("f-radius").value,
         only_main_list: $("f-main").checked,
+        skip_delivery: $("f-deliv").checked,
         cities: $("f-cities").value,
       }),
     });
