@@ -302,8 +302,13 @@ function renderStatus() {
     '<li class="kv"><span>Последняя успешная проверка</span><span>' + ago(st.last_ok) + "</span></li>" +
     '<li class="kv"><span>Состояние</span><span>' + esc(stateText) + "</span></li>" +
     '<li class="kv"><span>Найдено за сутки</span><span>' + S.found_24h + "</span></li>" +
+    '<li class="kv"><span>Версия сервера</span><span>' + esc(S.server_version || "?") + "</span></li>" +
+    '<li class="kv"><span>Версия парсера</span><span>' + esc(st.worker_version || "старая") + "</span></li>" +
     "</ul>" +
     (st.message ? '<p class="note">' + esc(st.message) + "</p>" : "") +
+    (st.worker_version !== S.server_version
+      ? '<p class="warn">Версия парсера на компьютере (' + esc(st.worker_version || "старая") + ") не совпадает с версией сервера (" + esc(S.server_version || "?") + "). Замените файлы парсера на ПК и перезапустите его.</p>"
+      : "") +
     '<div class="actions"><button class="btn2" data-cmd="check_now">Проверить сейчас</button>' +
     '<button class="btn2" data-cmd="restart">Перезапустить парсер</button></div>' +
     '<p class="note">«Перезапустить» работает, если парсер запущен через start_worker.bat. Он вернётся на связь примерно через минуту.</p>';
