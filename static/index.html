@@ -87,8 +87,9 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, a:focus-visib
 .danger { color: var(--bad); }
 
 /* вкладки */
-.tabs { display: flex; gap: 4px; margin: 4px 0 18px; padding: 4px; background: var(--sec); border-radius: 12px; }
-.tabs button { flex: 1; padding: 9px 4px; border: 0; border-radius: 9px; background: none; color: var(--hint); font-size: 14px; font-weight: 600; }
+.tabs { display: flex; gap: 4px; margin: 4px 0 18px; padding: 4px; background: var(--sec); border-radius: 12px; overflow-x: auto; scrollbar-width: none; }
+.tabs::-webkit-scrollbar { display: none; }
+.tabs button { flex: 1 0 auto; padding: 9px 12px; border: 0; border-radius: 9px; background: none; color: var(--hint); font-size: 14px; font-weight: 600; white-space: nowrap; }
 .tabs button[aria-selected="true"] { background: var(--bg); color: var(--text); }
 
 /* списки: структура — тонкие линии между строками */
@@ -125,6 +126,10 @@ textarea { min-height: 84px; resize: vertical; }
 .note { margin-top: 6px; font-size: 13px; color: var(--hint); }
 .warn { margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: rgba(194, 138, 6, .14); font-size: 14px; }
 .empty { padding: 28px 0; text-align: center; color: var(--hint); }
+.heart { flex: none; border: 0; background: none; font-size: 24px; line-height: 1; padding: 2px 4px; }
+.actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 22px; }
+.btn2 { padding: 12px 8px; border: 0; border-radius: 12px; background: var(--sec); color: var(--text); font-weight: 600; font-size: 15px; }
+.btn2:disabled { opacity: .6; }
 
 #toast { position: fixed; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom)); transform: translate(-50%, 20px);
   max-width: 88%; padding: 10px 16px; border-radius: 12px; background: var(--text); color: var(--bg);
@@ -144,6 +149,7 @@ textarea { min-height: 84px; resize: vertical; }
   <nav class="tabs" role="tablist" aria-label="Разделы">
     <button role="tab" data-tab="status" aria-selected="true">Статус</button>
     <button role="tab" data-tab="searches" aria-selected="false">Поиски</button>
+    <button role="tab" data-tab="favorites" aria-selected="false">Избранное</button>
     <button role="tab" data-tab="filters" aria-selected="false">Настройки</button>
     <button role="tab" data-tab="history" aria-selected="false">История</button>
   </nav>
@@ -186,6 +192,8 @@ textarea { min-height: 84px; resize: vertical; }
       <button class="primary" type="submit">Сохранить настройки</button>
     </form>
   </section>
+
+  <section id="tab-favorites" hidden></section>
 
   <section id="tab-history" hidden></section>
 </main>
@@ -281,7 +289,10 @@ function renderStatus() {
     '<li class="kv"><span>Состояние</span><span>' + esc(stateText) + "</span></li>" +
     '<li class="kv"><span>Найдено за сутки</span><span>' + S.found_24h + "</span></li>" +
     "</ul>" +
-    (st.message ? '<p class="note">' + esc(st.message) + "</p>" : "");
+    (st.message ? '<p class="note">' + esc(st.message) + "</p>" : "") +
+    '<div class="actions"><button class="btn2" data-cmd="check_now">Проверить сейчас</button>' +
+    '<button class="btn2" data-cmd="restart">Перезапустить парсер</button></div>' +
+    '<p class="note">«Перезапустить» работает, если парсер запущен через start_worker.bat. Он вернётся на связь примерно через минуту.</p>';
 }
 
 function renderSearches() {
@@ -312,6 +323,16 @@ function fillFilters() {
   filtersFilled = true;
 }
 
+function itemHtml(f, heartAttr, heartIcon, heartLabel) {
+  return '<li class="item"><div class="row-top"><div>' +
+    '<a href="' + esc(f.url) + '" data-open="' + esc(f.url) + '" class="item-title">' + esc(f.title) + "</a>" +
+    '<div class="item-meta">' + esc([f.price, f.date_text].filter(Boolean).join(", ")) + "</div>" +
+    (f.location ? '<div class="item-meta">' + esc(f.location) + "</div>" : "") +
+    '<div class="item-meta">' + (f.found_at ? "Найдено " + ago(f.found_at) : "Добавлено " + ago(f.fav_at)) +
+    (f.search_name ? ", поиск «" + esc(f.search_name) + "»" : "") + "</div></div>" +
+    '<button class="heart" ' + heartAttr + ' aria-label="' + heartLabel + '">' + heartIcon + "</button></div></li>";
+}
+
 function renderHistory() {
   const box = $("tab-history");
   if (!S.found.length) {
@@ -319,9 +340,18 @@ function renderHistory() {
     return;
   }
   box.innerHTML = '<ul class="rows">' + S.found.map((f) =>
-    '<li class="item"><a href="' + esc(f.url) + '" data-open="' + esc(f.url) + '" class="item-title">' + esc(f.title) + "</a>" +
-    '<div class="item-meta">' + esc([f.price, f.date_text].filter(Boolean).join(", ")) + "</div>" +
-    '<div class="item-meta">Найдено ' + ago(f.found_at) + (f.search_name ? ", поиск «" + esc(f.search_name) + "»" : "") + "</div></li>"
+    itemHtml(f, 'data-fav="' + f.id + '"', f.fav ? "❤️" : "🤍", f.fav ? "Убрать из избранного" : "В избранное")
+  ).join("") + "</ul>";
+}
+
+function renderFavorites() {
+  const box = $("tab-favorites");
+  if (!S.favorites.length) {
+    box.innerHTML = '<p class="empty">Здесь будут объявления, отмеченные сердечком в чате с ботом или во вкладке «История».</p>';
+    return;
+  }
+  box.innerHTML = '<ul class="rows">' + S.favorites.map((f) =>
+    itemHtml(f, 'data-unfav="' + f.id + '"', "❤️", "Убрать из избранного")
   ).join("") + "</ul>";
 }
 
@@ -330,13 +360,14 @@ function renderAll() {
   renderStatus();
   renderSearches();
   renderHistory();
+  renderFavorites();
   if (!filtersFilled) fillFilters();
 }
 
 function showTab(name) {
   tab = name;
   document.querySelectorAll(".tabs button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.tab === name)));
-  ["status", "searches", "filters", "history"].forEach((t) => ($("tab-" + t).hidden = t !== name));
+  ["status", "searches", "favorites", "filters", "history"].forEach((t) => ($("tab-" + t).hidden = t !== name));
 }
 
 /* ---------- загрузка и действия ---------- */
@@ -384,9 +415,29 @@ $("search-list").addEventListener("click", (e) => {
     act(() => api("/api/searches/" + id, { method: "DELETE" }), "Поиск удалён");
   }
 });
-$("tab-history").addEventListener("click", (e) => {
+function onItemClick(e) {
   const a = e.target.closest("a[data-open]");
-  if (a) { e.preventDefault(); openLink(a.dataset.open); }
+  if (a) { e.preventDefault(); openLink(a.dataset.open); return; }
+  const fav = e.target.closest("button[data-fav]");
+  if (fav) {
+    act(() => api("/api/favorites/toggle", { method: "POST", body: JSON.stringify({ found_id: Number(fav.dataset.fav) }) }));
+    return;
+  }
+  const un = e.target.closest("button[data-unfav]");
+  if (un) act(() => api("/api/favorites/" + un.dataset.unfav, { method: "DELETE" }), "Убрано из избранного");
+}
+$("tab-history").addEventListener("click", onItemClick);
+$("tab-favorites").addEventListener("click", onItemClick);
+
+$("tab-status").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-cmd]");
+  if (!b) return;
+  const cmd = b.dataset.cmd;
+  if (cmd === "restart" && !confirm("Перезапустить парсер на компьютере?")) return;
+  act(
+    () => api("/api/command", { method: "POST", body: JSON.stringify({ type: cmd }) }),
+    cmd === "restart" ? "Команда отправлена: парсер перезапустится" : "Команда отправлена: проверка начнётся в течение 10 секунд"
+  );
 });
 
 $("search-form").addEventListener("submit", (e) => {
