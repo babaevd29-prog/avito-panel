@@ -56,8 +56,8 @@ DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data")))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "panel.db"
 
-ONLINE_WINDOW = 300  # парсер считается «на связи», если выходил на связь не позже 5 минут назад
-OFFLINE_ALERT_AFTER = 600
+ONLINE_WINDOW = 150  # парсер считается «на связи», если выходил на связь не позже 2,5 минут назад
+OFFLINE_ALERT_AFTER = 420
 MAX_NOTIFY_PER_BATCH = 15
 MAX_SEARCHES = 10
 
@@ -85,6 +85,10 @@ CREATE TABLE IF NOT EXISTS found (
 CREATE TABLE IF NOT EXISTS outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL,
     sent INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS favorites (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, item_key TEXT NOT NULL UNIQUE, search_id INTEGER,
+    search_name TEXT, title TEXT, price TEXT, location TEXT, date_text TEXT, url TEXT,
+    fav_at INTEGER NOT NULL);
 """
 
 _con = None
@@ -97,6 +101,14 @@ def init_db() -> None:
     _con.row_factory = sqlite3.Row
     with _lock:
         _con.executescript(SCHEMA)
+        # миграции для баз, созданных старой версией
+        def cols(table):
+            return {r["name"] for r in _con.execute(f"PRAGMA table_info({table})")}
+
+        if "location" not in cols("found"):
+            _con.execute("ALTER TABLE found ADD COLUMN location TEXT")
+        if "markup" not in cols("outbox"):
+            _con.execute("ALTER TABLE outbox ADD COLUMN markup TEXT")
         _con.commit()
 
 
@@ -154,8 +166,36 @@ def save_settings(s: dict) -> None:
     kv_set("settings", json.dumps(s, ensure_ascii=False))
 
 
-def enqueue(text: str) -> None:
-    run("INSERT INTO outbox(text, created) VALUES (?, ?)", (text, int(time.time())))
+def enqueue(text: str, markup=None) -> None:
+    run(
+        "INSERT INTO outbox(text, markup, created) VALUES (?, ?, ?)",
+        (text, json.dumps(markup) if markup else None, int(time.time())),
+    )
+
+
+def fav_markup(found_id: int, is_fav: bool) -> dict:
+    label = "❤️ В избранном" if is_fav else "🤍 В избранное"
+    return {"inline_keyboard": [[{"text": label, "callback_data": f"fav:{found_id}"}]]}
+
+
+def toggle_favorite(found_id: int):
+    """True: добавлено, False: убрано, None: объявление не найдено."""
+    f = one(
+        "SELECT f.*, s.name AS search_name FROM found f LEFT JOIN searches s ON s.id = f.search_id WHERE f.id=?",
+        (found_id,),
+    )
+    if not f:
+        return None
+    key = f"{f['search_id']}:{f['item_id']}"
+    if one("SELECT id FROM favorites WHERE item_key=?", (key,)):
+        run("DELETE FROM favorites WHERE item_key=?", (key,))
+        return False
+    run(
+        "INSERT INTO favorites(item_key, search_id, search_name, title, price, location, date_text, url, fav_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?)",
+        (key, f["search_id"], f["search_name"], f["title"], f["price"], f["location"], f["date_text"], f["url"], int(time.time())),
+    )
+    return True
 
 
 # ------------------------------------------------------------------ Telegram
@@ -168,12 +208,12 @@ def tg_call(method: str, payload: dict, timeout: int = 20):
     return sess.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", json=payload, timeout=timeout, **kwargs)
 
 
-def tg_send(text: str):
+def tg_send(text: str, markup=None):
     """Возвращает (успех, сколько секунд подождать до повтора)."""
-    r = tg_call(
-        "sendMessage",
-        {"chat_id": OWNER_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": False},
-    )
+    payload = {"chat_id": OWNER_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": False}
+    if markup:
+        payload["reply_markup"] = markup
+    r = tg_call("sendMessage", payload)
     if r.status_code == 200:
         return True, 0
     retry = 0
@@ -196,11 +236,11 @@ def notifier_loop() -> None:
             seen_ts = kv_get("worker_seen")
             if seen_ts and now - int(seen_ts) > OFFLINE_ALERT_AFTER and kv_get("offline_alerted") != "1":
                 kv_set("offline_alerted", "1")
-                enqueue("⚠️ Парсер на ПК не выходит на связь больше 10 минут (компьютер выключен или спит?).")
+                enqueue("⚠️ Парсер на ПК не выходит на связь больше 7 минут (компьютер выключен или спит?).")
 
             if BOT_TOKEN and OWNER_ID:
-                for r in rows("SELECT id, text FROM outbox WHERE sent=0 ORDER BY id LIMIT 5"):
-                    ok, retry = tg_send(r["text"])
+                for r in rows("SELECT id, text, markup FROM outbox WHERE sent=0 ORDER BY id LIMIT 5"):
+                    ok, retry = tg_send(r["text"], json.loads(r["markup"]) if r["markup"] else None)
                     if not ok:
                         delay = max(20, retry)
                         break
@@ -216,6 +256,31 @@ def notifier_loop() -> None:
             log.warning("Отправка не удалась: %s", safe(e)[:200])
             delay = 30
         time.sleep(delay)
+
+
+def handle_callback(cb: dict) -> None:
+    cid = cb.get("id")
+    user_id = (cb.get("from") or {}).get("id")
+    data = cb.get("data", "")
+    if user_id != OWNER_ID:
+        tg_call("answerCallbackQuery", {"callback_query_id": cid, "text": "Нет доступа"})
+        return
+    if data.startswith("fav:"):
+        fid = to_int_or_none(data[4:])
+        state = toggle_favorite(fid) if fid is not None else None
+        if state is None:
+            tg_call("answerCallbackQuery", {"callback_query_id": cid, "text": "Объявление не найдено (оно уже удалено из истории)."})
+            return
+        tg_call(
+            "answerCallbackQuery",
+            {"callback_query_id": cid, "text": "Добавлено в избранное ❤️" if state else "Убрано из избранного"},
+        )
+        msg = cb.get("message") or {}
+        if msg.get("message_id") and (msg.get("chat") or {}).get("id"):
+            tg_call(
+                "editMessageReplyMarkup",
+                {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"], "reply_markup": fav_markup(fid, state)},
+            )
 
 
 def updates_loop() -> None:
@@ -237,7 +302,7 @@ def updates_loop() -> None:
         try:
             r = tg_call(
                 "getUpdates",
-                {"offset": offset, "timeout": 25, "allowed_updates": ["message"]},
+                {"offset": offset, "timeout": 25, "allowed_updates": ["message", "callback_query"]},
                 timeout=40,
             )
             if r.status_code != 200:
@@ -246,6 +311,12 @@ def updates_loop() -> None:
                 continue
             for u in r.json().get("result", []):
                 offset = u["update_id"] + 1
+                if u.get("callback_query"):
+                    try:
+                        handle_callback(u["callback_query"])
+                    except Exception as e:  # noqa: BLE001
+                        log.warning("callback не обработан: %s", safe(e)[:200])
+                    continue
                 m = u.get("message") or {}
                 chat_id = (m.get("chat") or {}).get("id")
                 user_id = (m.get("from") or {}).get("id")
@@ -268,6 +339,21 @@ def updates_loop() -> None:
         except Exception as e:  # noqa: BLE001
             log.warning("getUpdates не удалось: %s", safe(e)[:200])
             time.sleep(20)
+
+
+def menu_reset() -> None:
+    """Сбрасывает «личную» кнопку меню в чате владельца на настройку по умолчанию из @BotFather.
+    Старые копии бота могли оставить в чате кнопку со своим адресом, и она перебивает BotFather."""
+    while True:
+        try:
+            r = tg_call("setChatMenuButton", {"chat_id": OWNER_ID, "menu_button": {"type": "default"}})
+            if r.status_code == 200:
+                log.info("Кнопка меню в чате сброшена на настройку из @BotFather")
+                return
+            log.warning("setChatMenuButton(default): %s", safe(r.text[:200]))
+        except Exception as e:  # noqa: BLE001
+            log.warning("Не удалось сбросить кнопку меню: %s", safe(e)[:200])
+        time.sleep(60)
 
 
 def menu_setter() -> None:
@@ -397,6 +483,7 @@ def clean_items(raw) -> list:
                 "title": str(it.get("title", ""))[:300],
                 "price": str(it.get("price", ""))[:60],
                 "date": str(it.get("date", ""))[:60],
+                "location": str(it.get("location", ""))[:200],
                 "url": url,
             }
         )
@@ -404,14 +491,15 @@ def clean_items(raw) -> list:
 
 
 def format_message(it: dict, search_name: str, multi: bool) -> str:
-    lines = [f"🆕 <b>{escape(it['title'])}</b>"]
+    lines = [it["url"], "", f"🏷 <b>{escape(it['title'])}</b>"]
     if it["price"]:
         lines.append(f"💰 {escape(it['price'])}")
+    if it.get("location"):
+        lines.append(f"📍 {escape(it['location'])}")
     if it["date"]:
         lines.append(f"🕒 {escape(it['date'])}")
     if multi:
         lines.append(f"🔎 {escape(search_name)}")
-    lines.append(it["url"])
     return "\n".join(lines)
 
 
@@ -440,7 +528,8 @@ def api_state():
     seen_ts = kv_get("worker_seen")
     seen_ts = int(seen_ts) if seen_ts else None
     history = rows(
-        "SELECT f.id, f.title, f.price, f.date_text, f.url, f.found_at, s.name AS search_name "
+        "SELECT f.id, f.title, f.price, f.location, f.date_text, f.url, f.found_at, s.name AS search_name, "
+        "(SELECT COUNT(*) FROM favorites v WHERE v.item_key = f.search_id || ':' || f.item_id) AS fav "
         "FROM found f LEFT JOIN searches s ON s.id = f.search_id ORDER BY f.id DESC LIMIT 50"
     )
     day = one("SELECT COUNT(*) AS n FROM found WHERE found_at > ?", (now - 86400,))["n"]
@@ -458,6 +547,9 @@ def api_state():
         },
         found=history,
         found_24h=day,
+        favorites=rows(
+            "SELECT id, title, price, location, date_text, url, search_name, fav_at FROM favorites ORDER BY id DESC LIMIT 200"
+        ),
     )
 
 
@@ -486,6 +578,36 @@ def api_settings():
         s["stop_words"] = words[:50]
     save_settings(s)
     return jsonify(settings=s)
+
+
+@app.post("/api/favorites/toggle")
+@user_required
+def api_fav_toggle():
+    d = request.get_json(silent=True) or {}
+    fid = to_int_or_none(d.get("found_id"))
+    state = toggle_favorite(fid) if fid is not None else None
+    if state is None:
+        return jsonify(error="Объявление не найдено."), 404
+    return jsonify(fav=state)
+
+
+@app.delete("/api/favorites/<int:fid>")
+@user_required
+def api_fav_delete(fid: int):
+    run("DELETE FROM favorites WHERE id=?", (fid,))
+    return jsonify(ok=True)
+
+
+@app.post("/api/command")
+@user_required
+def api_command():
+    d = request.get_json(silent=True) or {}
+    cmd = str(d.get("type", ""))
+    if cmd not in ("restart", "check_now"):
+        return jsonify(error="Неизвестная команда."), 400
+    kv_set("cmd_seq", int(kv_get("cmd_seq", "0") or 0) + 1)
+    kv_set("cmd_type", cmd)
+    return jsonify(ok=True)
 
 
 @app.post("/api/searches")
@@ -526,7 +648,9 @@ def api_search_delete(sid: int):
 @worker_required
 def worker_config():
     s = get_settings()
+    kv_set("worker_seen", int(time.time()))  # запрос конфига считаем пульсом парсера
     return jsonify(
+        cmd={"seq": int(kv_get("cmd_seq", "0") or 0), "type": kv_get("cmd_type", "")},
         paused=s["paused"],
         interval_min=s["interval_min"],
         interval_max=s["interval_max"],
@@ -558,13 +682,15 @@ def worker_items():
     multi = one("SELECT COUNT(*) AS n FROM searches WHERE enabled=1")["n"] > 1
     wanted = [it for it in new if passes(it, st)]  # порядок страницы: самые новые сверху
     now = int(time.time())
+    found_ids = {}
     for it in wanted:
-        run(
-            "INSERT INTO found(search_id, item_id, title, price, date_text, url, found_at) VALUES (?,?,?,?,?,?,?)",
-            (sid, it["id"], it["title"], it["price"], it["date"], it["url"], now),
+        cur = run(
+            "INSERT INTO found(search_id, item_id, title, price, location, date_text, url, found_at) VALUES (?,?,?,?,?,?,?,?)",
+            (sid, it["id"], it["title"], it["price"], it["location"], it["date"], it["url"], now),
         )
+        found_ids[it["id"]] = cur.lastrowid
     for it in reversed(wanted[:MAX_NOTIFY_PER_BATCH]):  # старые первыми, самое новое внизу
-        enqueue(format_message(it, search["name"], multi))
+        enqueue(format_message(it, search["name"], multi), fav_markup(found_ids[it["id"]], False))
     if len(wanted) > MAX_NOTIFY_PER_BATCH:
         enqueue(f"…и ещё {len(wanted) - MAX_NOTIFY_PER_BATCH} новых, смотри в панели.")
     return jsonify(new=len(new), notified=len(wanted))
@@ -594,10 +720,21 @@ def worker_status():
     kv_set("worker_seen", now)
 
     bad = {"blocked", "captcha"}
-    if state in bad and prev.get("state") not in bad:
+    msg = str(d.get("message", ""))[:200]
+    prev_state = prev.get("state")
+    if d.get("event") == "started":
+        enqueue("🔄 Парсер на ПК запущен.")
+    if state in bad and prev_state not in bad:
         enqueue("⚠️ Авито просит проверку. Открой окно браузера на ПК и пройди капчу, парсер ждёт.")
-    elif state == "ok" and prev.get("state") in bad:
+    elif state == "error":
+        last = int(kv_get("last_error_alert", "0") or 0)
+        if prev_state != "error" or now - last > 1800:
+            kv_set("last_error_alert", now)
+            enqueue(f"❌ Ошибка парсера: {escape(msg) or 'без подробностей'}")
+    elif state == "ok" and prev_state in bad:
         enqueue("✅ Доступ к Авито восстановлен, мониторинг продолжается.")
+    elif state == "ok" and prev_state == "error":
+        enqueue("✅ Парсер снова работает без ошибок.")
     if kv_get("offline_alerted") == "1":
         kv_set("offline_alerted", "0")
         enqueue("✅ Парсер на ПК снова на связи.")
@@ -618,6 +755,8 @@ def main() -> None:
         threading.Thread(target=menu_setter, daemon=True).start()
     elif not PUBLIC_URL:
         log.info("PUBLIC_URL не задан: адрес запомню при первом открытии панели из Telegram.")
+        if BOT_TOKEN and OWNER_ID:
+            threading.Thread(target=menu_reset, daemon=True).start()
     log.info("Панель: http://%s:%s  (DEV_MODE=%s)", HOST, PORT, DEV_MODE)
     try:
         from waitress import serve
