@@ -64,6 +64,7 @@ DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data")))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "panel.db"
 
+VERSION = "r5"  # версия сервера: видна в /health и в панели, помогает понять, что обновление применилось
 ONLINE_WINDOW = 150  # парсер считается «на связи», если выходил на связь не позже 2,5 минут назад
 OFFLINE_ALERT_AFTER = 420
 MAX_NOTIFY_PER_BATCH = 15
@@ -712,7 +713,7 @@ def index():
 
 @app.get("/health")
 def health():
-    return jsonify(ok=True)
+    return jsonify(ok=True, version=VERSION)
 
 
 # ---- для мини-приложения
@@ -732,6 +733,7 @@ def api_state():
     return jsonify(
         now=now,
         dev=DEV_MODE,
+        server_version=VERSION,
         settings=get_settings(),
         searches=rows("SELECT id, name, url, enabled FROM searches ORDER BY id"),
         status={
@@ -739,6 +741,7 @@ def api_state():
             "message": status.get("message", ""),
             "last_ok": status.get("last_ok"),
             "worker_seen": seen_ts,
+            "worker_version": kv_get("worker_version"),
             "online": bool(seen_ts and now - seen_ts <= ONLINE_WINDOW),
         },
         found=history,
@@ -876,7 +879,16 @@ def worker_items():
     if not search:
         return jsonify(error="no such search"), 404
     sid = search["id"]
-    items = clean_items(d.get("items"))
+    raw_items = d.get("items") or []
+    if raw_items and not any(isinstance(x, dict) and "extra" in x for x in raw_items):
+        # старый парсер не присылает город и признак блока «ещё объявления»: фильтры бы не сработали
+        now = int(time.time())
+        if now - int(kv_get("outdated_alert", "0") or 0) > 3600:
+            kv_set("outdated_alert", now)
+            enqueue("⚠️ Парсер на ПК устарел (не присылает город объявления), поэтому фильтры по городам не работают. "
+                    "Замените на ПК файлы avito_monitor.py и avito_worker.py и перезапустите парсер.")
+        return jsonify(error="parser outdated"), 409
+    items = clean_items(raw_items)
     st = get_settings()
     items, pending = apply_region_filters(items, st)
     for it in items:
@@ -934,6 +946,8 @@ def worker_status():
         ),
     )
     kv_set("worker_seen", now)
+    if d.get("version"):
+        kv_set("worker_version", str(d["version"])[:20])
 
     bad = {"blocked", "captcha"}
     msg = str(d.get("message", ""))[:200]
