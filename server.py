@@ -64,7 +64,7 @@ DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data")))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "panel.db"
 
-VERSION = "r8"  # версия сервера: видна в /health и в панели, помогает понять, что обновление применилось
+VERSION = "r9"  # версия сервера: видна в /health и в панели, помогает понять, что обновление применилось
 ONLINE_WINDOW = 150  # парсер считается «на связи», если выходил на связь не позже 2,5 минут назад
 OFFLINE_ALERT_AFTER = 420
 MAX_NOTIFY_PER_BATCH = 15
@@ -604,6 +604,7 @@ def radius_status(it: dict, st: dict, center: dict, budget: list, state: dict):
     if row:
         if not row["found"]:
             return "unknown"  # карта такого места не знает: не теряем объявление, пометим
+        it["geo_km"] = row["dist"]
         return row["dist"] is not None and row["dist"] <= radius
     if budget[0] <= 0:
         return None
@@ -622,6 +623,7 @@ def radius_status(it: dict, st: dict, center: dict, budget: list, state: dict):
     log.info("Город «%s»: %s", it["city"], f"{dist:.0f} км от центра" if found else "на карте не найден")
     if not found:
         return "unknown"
+    it["geo_km"] = dist
     return dist <= radius
 
 
@@ -654,14 +656,19 @@ def apply_region_filters(items: list, st: dict):
     for it in items:  # в режиме радиуса блок «ещё объявления» проверяется по расстоянию, а не отбрасывается
         if it.get("distance_km") is not None:
             # Авито сам указал расстояние до объявления, его и используем (карта не нужна)
-            if (st["cities"] and it["city"] and city_ok(it, st["cities"])) or it["distance_km"] <= radius:
+            if st["cities"] and it["city"] and city_ok(it, st["cities"]) and it["distance_km"] > radius:
+                it["why"] = "город из вашего списка"
+                ok.append(it)
+            elif it["distance_km"] <= radius:
                 ok.append(it)
             continue
         if not it["city"]:
             if not it["extra"]:  # в основной выдаче город мог просто не указаться, в блоке «ещё» это чужие регионы
+                it["why"] = "в карточке нет ни города, ни расстояния (основная выдача)"
                 ok.append(it)
             continue
         if st["cities"] and city_ok(it, st["cities"]):
+            it["why"] = "город из вашего списка"
             ok.append(it)
             continue
         verdict = None if center is False else radius_status(it, st, center, budget, state)
@@ -733,10 +740,14 @@ def format_message(it: dict, search_name: str, multi: bool) -> str:
     if it.get("distance_km") is not None:
         d = it["distance_km"]
         lines.append(f"📏 {d:.0f} км" if d >= 10 else f"📏 {d:.1f} км")
+    elif it.get("geo_km") is not None:
+        lines.append(f"📏 ~{it['geo_km']:.0f} км (по карте)")
     if it["date"]:
         lines.append(f"🕒 {escape(it['date'])}")
     if multi:
         lines.append(f"🔎 {escape(search_name)}")
+    if it.get("why"):
+        lines.append(f"ℹ️ {escape(it['why'])}")
     return "\n".join(lines)
 
 
@@ -952,6 +963,13 @@ def worker_items():
         enqueue(f"🚀 Поиск «{escape(search['name'])}»: запомнил {len(new)} текущих объявлений, дальше присылаю только новые.")
         return jsonify(new=0, seeded=len(new))
 
+    for it in new:
+        if it in items:
+            log.info(
+                "Принято: %s | город=%s | км от Авито=%s | км по карте=%s | extra=%s | %s",
+                it["title"][:40], it["city"] or "-", it.get("distance_km"),
+                None if it.get("geo_km") is None else round(it["geo_km"]), it["extra"], it.get("why", ""),
+            )
     multi = one("SELECT COUNT(*) AS n FROM searches WHERE enabled=1")["n"] > 1
     wanted = [it for it in new if passes(it, st)]  # порядок страницы: самые новые сверху
     now = int(time.time())
