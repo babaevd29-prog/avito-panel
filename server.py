@@ -64,7 +64,7 @@ DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data")))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "panel.db"
 
-VERSION = "r9"  # версия сервера: видна в /health и в панели, помогает понять, что обновление применилось
+VERSION = "r10"  # версия сервера: видна в /health и в панели, помогает понять, что обновление применилось
 ONLINE_WINDOW = 150  # парсер считается «на связи», если выходил на связь не позже 2,5 минут назад
 OFFLINE_ALERT_AFTER = 420
 MAX_NOTIFY_PER_BATCH = 15
@@ -628,8 +628,11 @@ def radius_status(it: dict, st: dict, center: dict, budget: list, state: dict):
 
 
 def apply_region_filters(items: list, st: dict):
-    """Возвращает (подходящие объявления, объявления, по которым решение отложено)."""
+    """Возвращает (подходящие объявления, объявления с отложенным решением, статистика для журнала)."""
     radius = st["geo_radius_km"] if st["geo_center"] else 0
+    stats = {"режим": "радиус" if radius else "без радиуса", "всего": len(items), "принято": 0,
+             "далеко по Авито": 0, "далеко по карте": 0, "неизвестный город в блоке ещё": 0,
+             "без города в блоке ещё": 0, "отложено": 0}
     center = None
     state = {"failed": False, "ok": False}
     if radius:
@@ -649,7 +652,8 @@ def apply_region_filters(items: list, st: dict):
             items = [it for it in items if not it["extra"]]
         if st["cities"]:
             items = [it for it in items if city_ok(it, st["cities"])]
-        return items, []
+        stats["принято"] = len(items)
+        return items, [], stats
 
     ok, pending = [], []
     budget = [MAX_GEO_LOOKUPS]
@@ -661,11 +665,15 @@ def apply_region_filters(items: list, st: dict):
                 ok.append(it)
             elif it["distance_km"] <= radius:
                 ok.append(it)
+            else:
+                stats["далеко по Авито"] += 1
             continue
         if not it["city"]:
             if not it["extra"]:  # в основной выдаче город мог просто не указаться, в блоке «ещё» это чужие регионы
                 it["why"] = "в карточке нет ни города, ни расстояния (основная выдача)"
                 ok.append(it)
+            else:
+                stats["без города в блоке ещё"] += 1
             continue
         if st["cities"] and city_ok(it, st["cities"]):
             it["why"] = "город из вашего списка"
@@ -675,17 +683,25 @@ def apply_region_filters(items: list, st: dict):
         if verdict is True:
             ok.append(it)
         elif verdict == "unknown":
-            it["geo_unknown"] = True
-            ok.append(it)
+            if it["extra"]:
+                # блок «ещё» это другие регионы: если карта города не знает, «на авось» не пропускаем
+                stats["неизвестный город в блоке ещё"] += 1
+            else:
+                it["geo_unknown"] = True
+                ok.append(it)
         elif verdict is None:
             pending.append(it)
+            stats["отложено"] += 1
+        else:
+            stats["далеко по карте"] += 1
     if state["failed"] and kv_get("geo_alerted") != "1":
         kv_set("geo_alerted", "1")
         enqueue("⚠️ Не удаётся определить расстояние до городов (карта OpenStreetMap недоступна с сервера). Объявления из соседних городов придерживаю, пока связь не восстановится.")
     elif state["ok"] and not state["failed"] and kv_get("geo_alerted") == "1":
         kv_set("geo_alerted", "0")
         enqueue("✅ Карта снова доступна, расстояния определяются.")
-    return ok, pending
+    stats["принято"] = len(ok)
+    return ok, pending, stats
 
 
 def to_int_or_none(v):
@@ -945,7 +961,8 @@ def worker_items():
     st = get_settings()
     if st["skip_delivery"]:
         items = [it for it in items if not (it["delivery"] and not it["location"])]
-    items, pending = apply_region_filters(items, st)
+    items, pending, fstats = apply_region_filters(items, st)
+    log.info("Фильтр региона: %s", fstats)
     for it in items:
         it["raw_district"] = it["location"]  # район из карточки до добавления города
         it["location"] = place_text(it)  # «в Брянске, р-н Бежицкий»
@@ -958,10 +975,10 @@ def worker_items():
     for it in new:
         run("INSERT OR IGNORE INTO seen(search_id, item_id) VALUES (?, ?)", (sid, it["id"]))
     if not new:
-        return jsonify(new=0)
+        return jsonify(new=0, filter=fstats)
     if seeding:
         enqueue(f"🚀 Поиск «{escape(search['name'])}»: запомнил {len(new)} текущих объявлений, дальше присылаю только новые.")
-        return jsonify(new=0, seeded=len(new))
+        return jsonify(new=0, seeded=len(new), filter=fstats)
 
     for it in new:
         if it in items:
@@ -984,7 +1001,7 @@ def worker_items():
         enqueue(format_message(it, search["name"], multi), fav_markup(found_ids[it["id"]], False))
     if len(wanted) > MAX_NOTIFY_PER_BATCH:
         enqueue(f"…и ещё {len(wanted) - MAX_NOTIFY_PER_BATCH} новых, смотри в панели.")
-    return jsonify(new=len(new), notified=len(wanted))
+    return jsonify(new=len(new), notified=len(wanted), filter=fstats)
 
 
 @app.post("/api/worker/status")
