@@ -64,7 +64,7 @@ DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data")))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "panel.db"
 
-VERSION = "r10"  # версия сервера: видна в /health и в панели, помогает понять, что обновление применилось
+VERSION = "r11"  # версия сервера: видна в /health и в панели, помогает понять, что обновление применилось
 ONLINE_WINDOW = 150  # парсер считается «на связи», если выходил на связь не позже 2,5 минут назад
 OFFLINE_ALERT_AFTER = 420
 MAX_NOTIFY_PER_BATCH = 15
@@ -94,7 +94,7 @@ CREATE TABLE IF NOT EXISTS found (
 CREATE TABLE IF NOT EXISTS outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL,
     sent INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS geo_cache2 (
+CREATE TABLE IF NOT EXISTS geo_cache3 (
     city_key TEXT NOT NULL, center_key TEXT NOT NULL, radius INTEGER NOT NULL,
     found INTEGER NOT NULL, dist REAL, PRIMARY KEY (city_key, center_key, radius));
 CREATE TABLE IF NOT EXISTS favorites (
@@ -569,6 +569,31 @@ def get_center(name: str):
     return center
 
 
+PLACE_TYPES = {
+    "city", "town", "village", "hamlet", "suburb", "municipality", "locality", "isolated_dwelling",
+    "city_district", "quarter", "neighbourhood", "borough", "settlement",
+}
+
+
+def _norm(text: str) -> str:
+    return text.lower().replace("ё", "е")
+
+
+def place_distances(res: list, q: str, lat: float, lon: float) -> list:
+    """Расстояния только до настоящих населённых пунктов с подходящим названием.
+    Улицы, магазины и дома с похожим словом в названии отбрасываем (так «Москва» превратилась в точку у центра)."""
+    stem = _norm(q)[: max(4, len(q) - 2)]
+    out = []
+    for r in res:
+        kind = r.get("addresstype") or r.get("type") or ""
+        if kind not in PLACE_TYPES:
+            continue
+        if not _norm(r.get("name", "")).startswith(stem):
+            continue
+        out.append(haversine_km(lat, lon, float(r["lat"]), float(r["lon"])))
+    return out
+
+
 def city_distance(city: str, center: dict, radius_km: int):
     """(найден ли город рядом с центром, расстояние в км). Ищем только в квадрате вокруг центра,
     поэтому одноимённые деревни из других областей не путаются. Исключение: нет связи с картой."""
@@ -578,13 +603,13 @@ def city_distance(city: str, center: dict, radius_km: int):
     viewbox = f"{lon - dlon},{lat + dlat},{lon + dlon},{lat - dlat}"
     for q in city_variants(city):
         res = nominatim({"q": q, "viewbox": viewbox, "bounded": 1})
-        dists = [haversine_km(lat, lon, float(r["lat"]), float(r["lon"])) for r in res]
+        dists = place_distances(res, q, lat, lon)
         if dists:
             return True, min(dists)
     # в квадрате не нашли: ищем по всей России, чтобы отличить «далёкий город» от «карта такого названия не знает»
     for q in city_variants(city):
         res = nominatim({"q": q})
-        dists = [haversine_km(lat, lon, float(r["lat"]), float(r["lon"])) for r in res]
+        dists = place_distances(res, q, lat, lon)
         if dists:
             return True, min(dists)
     return False, None
@@ -598,7 +623,7 @@ def radius_status(it: dict, st: dict, center: dict, budget: list, state: dict):
         return True  # объявление из самого центрального города
     radius = st["geo_radius_km"]
     row = one(
-        "SELECT found, dist FROM geo_cache2 WHERE city_key=? AND center_key=? AND radius=?",
+        "SELECT found, dist FROM geo_cache3 WHERE city_key=? AND center_key=? AND radius=?",
         (city, center["key"], radius),
     )
     if row:
@@ -617,7 +642,7 @@ def radius_status(it: dict, st: dict, center: dict, budget: list, state: dict):
         return None
     state["ok"] = True
     run(
-        "INSERT OR REPLACE INTO geo_cache2(city_key, center_key, radius, found, dist) VALUES (?,?,?,?,?)",
+        "INSERT OR REPLACE INTO geo_cache3(city_key, center_key, radius, found, dist) VALUES (?,?,?,?,?)",
         (city, center["key"], radius, 1 if found else 0, dist),
     )
     log.info("Город «%s»: %s", it["city"], f"{dist:.0f} км от центра" if found else "на карте не найден")
