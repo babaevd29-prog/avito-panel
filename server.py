@@ -21,6 +21,7 @@ import re
 import sqlite3
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
 from urllib.parse import parse_qsl
@@ -69,6 +70,18 @@ ONLINE_WINDOW = 150  # парсер считается «на связи», ес
 OFFLINE_ALERT_AFTER = 420
 MAX_NOTIFY_PER_BATCH = 15
 MAX_SEARCHES = 10
+BUILD = "reminder1"  # метка сборки сервера, видна в /health
+REMINDER_ENABLED = os.getenv("REMINDER_ENABLED", "1") != "0"
+REMINDER_HOUR = int(os.getenv("REMINDER_HOUR", "20"))  # во сколько присылать напоминание
+REMINDER_TZ = int(os.getenv("REMINDER_TZ_OFFSET", "3"))  # часовой пояс в часах от UTC, 3 = Москва (Брянск)
+REMINDER_MAX_LATE = 4 * 3600  # если сервер проспал время дольше, чем на 4 часа, напоминание пропускаем
+REMINDER_TEXT = (
+    "🔔 <b>Напоминание</b>\n\n"
+    "Загляни за ежедневными бонусами:\n"
+    "• Рубап\n"
+    "• Озон\n"
+    "• Яндекс Маркет: https://market.yandex.ru/kolesoprizov?source=home_coin"
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s", datefmt="%d.%m %H:%M:%S")
 log = logging.getLogger("panel")
@@ -243,6 +256,83 @@ def tg_send(text: str, markup=None):
     return False, retry
 
 
+# ------------------------------------------------------------ ежедневное напоминание
+def next_reminder_after(ts: float) -> int:
+    """Ближайшее время REMINDER_HOUR:00 строго после момента ts (в нужном часовом поясе)."""
+    tz = timezone(timedelta(hours=REMINDER_TZ))
+    now = datetime.fromtimestamp(ts, tz)
+    t = now.replace(hour=REMINDER_HOUR, minute=0, second=0, microsecond=0)
+    if t <= now:
+        t += timedelta(days=1)
+    return int(t.timestamp())
+
+
+def reminder_markup() -> dict:
+    return {"inline_keyboard": [[
+        {"text": "✅ Перешёл", "callback_data": "rem:done"},
+        {"text": "⏰ Отложить на час", "callback_data": "rem:snooze"},
+    ]]}
+
+
+def send_reminder(chat_id=None) -> bool:
+    try:
+        r = tg_call(
+            "sendMessage",
+            {
+                "chat_id": chat_id or OWNER_ID,
+                "text": REMINDER_TEXT,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+                "reply_markup": reminder_markup(),
+            },
+        )
+        if r.status_code == 200:
+            return True
+        log.warning("Напоминание не отправлено: %s %s", r.status_code, safe(r.text[:200]))
+    except Exception as e:  # noqa: BLE001
+        log.warning("Напоминание не отправлено: %s", safe(e)[:200])
+    return False
+
+
+def reminder_tick(now: float):
+    """Проверяет, не пора ли напомнить. False: пора, но отправить не удалось (повторим позже)."""
+    st = kv_get_json("reminder", {})
+    if "next" not in st:
+        st["next"] = next_reminder_after(now)
+        kv_set("reminder", json.dumps(st))
+        return True
+    daily_due = now >= st["next"]
+    snooze_due = bool(st.get("snooze")) and now >= st["snooze"]
+    if not (daily_due or snooze_due):
+        return True
+    late = (now - st["next"] > REMINDER_MAX_LATE) if daily_due and not snooze_due else False
+    if not late and not send_reminder():
+        return False
+    if late:
+        log.info("Напоминание пропущено: сервер был недоступен в нужное время")
+    else:
+        log.info("Напоминание отправлено")
+    if daily_due:
+        st["next"] = next_reminder_after(now)  # следующее: завтра в REMINDER_HOUR:00
+    if snooze_due:
+        st["snooze"] = 0
+    kv_set("reminder", json.dumps(st))
+    return True
+
+
+def reminder_answer(kind: str, now: float) -> str:
+    """Нажатие кнопки под напоминанием. kind: done или snooze. Возвращает текст-подтверждение."""
+    st = kv_get_json("reminder", {})
+    if kind == "snooze":
+        st["snooze"] = int(now) + 3600
+        text = "Напомню через час ⏰"
+    else:
+        st["snooze"] = 0  # отложенных повторов больше не нужно; завтрашнее напоминание уже запланировано
+        text = "Отмечено ✅ Завтра напомню снова"
+    kv_set("reminder", json.dumps(st))
+    return text
+
+
 def notifier_loop() -> None:
     """Отправляет сообщения из очереди и следит, что парсер на ПК жив."""
     last_cleanup = 0
@@ -255,6 +345,9 @@ def notifier_loop() -> None:
                 kv_set("offline_alerted", "1")
                 enqueue("⚠️ Парсер на ПК не выходит на связь больше 7 минут (компьютер выключен или спит?).")
 
+            if BOT_TOKEN and OWNER_ID and REMINDER_ENABLED:
+                if reminder_tick(now) is False:
+                    delay = max(delay, 30)
             if BOT_TOKEN and OWNER_ID:
                 for r in rows("SELECT id, text, markup FROM outbox WHERE sent=0 ORDER BY id LIMIT 5"):
                     ok, retry = tg_send(r["text"], json.loads(r["markup"]) if r["markup"] else None)
@@ -281,6 +374,25 @@ def handle_callback(cb: dict) -> None:
     data = cb.get("data", "")
     if user_id != OWNER_ID:
         tg_call("answerCallbackQuery", {"callback_query_id": cid, "text": "Нет доступа"})
+        return
+    if data in ("rem:done", "rem:snooze"):
+        kind = data.split(":")[1]
+        text = reminder_answer(kind, time.time())
+        tg_call("answerCallbackQuery", {"callback_query_id": cid, "text": text})
+        msg = cb.get("message") or {}
+        if msg.get("message_id") and (msg.get("chat") or {}).get("id"):
+            label = "✅ Перешёл" if kind == "done" else "⏰ Напомню через час"
+            tg_call(
+                "editMessageReplyMarkup",
+                {
+                    "chat_id": msg["chat"]["id"],
+                    "message_id": msg["message_id"],
+                    "reply_markup": {"inline_keyboard": [[{"text": label, "callback_data": "noop"}]]},
+                },
+            )
+        return
+    if data == "noop":
+        tg_call("answerCallbackQuery", {"callback_query_id": cid})
         return
     if data.startswith("fav:"):
         fid = to_int_or_none(data[4:])
@@ -339,6 +451,9 @@ def updates_loop() -> None:
                 user_id = (m.get("from") or {}).get("id")
                 if not chat_id or user_id != OWNER_ID:
                     continue  # чужим не отвечаем
+                if (m.get("text") or "").strip().lower() in ("/reminder", "/напоминание"):
+                    send_reminder(chat_id)  # проверка: прислать напоминание прямо сейчас
+                    continue
                 url = effective_public_url()
                 if url:
                     payload = {
@@ -805,7 +920,7 @@ def index():
 
 @app.get("/health")
 def health():
-    return jsonify(ok=True, version=VERSION)
+    return jsonify(ok=True, version=VERSION, build=BUILD)
 
 
 # ---- для мини-приложения
